@@ -4,6 +4,7 @@
 #   TORC, TORC_MODEL   a built ToRc checkout, and the same weights converted to .torc (it also has the benchmark client)
 #   LLAMA              the folder with llama-server.exe; LLAMA_ARGS its settings (the default is what was fastest here)
 #   MMPROJ             the vision file; ROUNDS, SIZES
+#   ORDER              the engines in order, as "llama torc a16"
 #   QUICK=1            about a quarter of an hour: one round, two prompt sizes run once, five chat prompts, four pictures
 . "$(dirname "$0")/common.sh"
 : "${TORC:?set TORC to a ToRc checkout: its benchmark client is used for all}"
@@ -21,10 +22,13 @@ one() { # name port command...
   PORT=$port python "$ROOT/scripts/pictures.py" | cut -c1-110
   kill $p; wait $p 2>/dev/null; sleep 20
 }
-for r in $(seq ${ROUNDS:-2}); do
-  one a16 8190 "$A16" serve "$A16_MODEL" port=8190 mmproj="$MMPROJ"
+a16() { one a16 8190 "$A16" serve "$A16_MODEL" port=8190 mmproj="$MMPROJ"; }
+torc() {
   [ -n "$TORC_MODEL" ] && TORC_NPU=1 TORC_GPU_ATTN=1 TORC_DECODE_THREADS=12 TORC_WARM=wait TORC_MMPROJ="$MMPROJ" \
     one torc 8187 "$TORC/target/release/torc-server.exe" "$TORC_MODEL" 8187 auto 20000 ref
+}
+llama() {
   [ -n "$LLAMA" ] && one llama.cpp 8188 "$LLAMA/llama-server.exe" -m "$A16_MODEL" --mmproj "$MMPROJ" --image-max-tokens 1024 \
     --port 8188 -c 20000 -np 1 ${LLAMA_ARGS:--t 12 -tb 18 -ub 2048 -b 2048 --spec-type draft-mtp}
-done
+}
+for r in $(seq ${ROUNDS:-2}); do for e in ${ORDER:-a16 torc llama}; do $e; done; done

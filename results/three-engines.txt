@@ -1,0 +1,65 @@
+# scripts/compare.sh, QUICK=1, 13 December 2026, AC power. a16 (this engine), ToRc v0.1.12, llama.cpp b13171 (CPU build).
+# Round 1: the laptop was slower than usual for a16 and ToRc.
+== a16 13:25:09
+1k: warm-up, run 1: read 509.2 write 51.8
+4k: warm-up, run 1: read 341.7 write 42.0
+temperature 0: 1500 tokens, 29.4 tok/s, 421 of 710 drafts right
+right text: 333 tokens, 3.0 s: 'Invoice 48213\n\nDue: 17 March\n\nTotal: $1,294.50' 
+right shapes: 336 tokens, 5.1 s: 'Here is a description of each shape, its colour, and its location in the ima
+right chart: 517 tokens, 4.0 s: 'Looking at the bar chart:\n\n- **Highest bar**: **Thursday (Thu)** with a val
+right follow-up: 342 of 360 cached, 0.4 s: 'It is due on **17 March**.'
+all right
+== torc 13:29:19
+1k: warm-up, run 1: read 121.1 write 21.2
+4k: warm-up, run 1: read 106.4 write 22.7
+temperature 0: 1500 tokens, 25.3 tok/s, 0 of 0 drafts right
+right text: 333 tokens, 5.8 s: 'Invoice 48213\n\nDue: 17 March\n\nTotal: $1,294.50' 
+right shapes: 336 tokens, 5.5 s: 'Based on the image provided, here are the names, colours, and locations of e
+right chart: 517 tokens, 8.0 s: 'Based on the bar chart:\n\n- **Highest bar**: **Thursday (Thu)** with a value
+right follow-up: 0 of 365 cached, 3.8 s: 'Based on the image, the invoice is due on **17 March**.'
+all right
+== llama.cpp 13:34:42
+1k: warm-up, run 1: read 130.6 write 24.9
+4k: warm-up, run 1: read 127.3 write 25.1
+temperature 0: 1500 tokens, 24.5 tok/s, 822 of 2007 drafts right
+right text: 333 tokens, 6.2 s: 'Invoice 48213\n\nDue: 17 March\n\nTotal: $1,294.50' 
+right shapes: 336 tokens, 7.0 s: 'Based on the image, here are the shapes, their colours, and their locations:
+right chart: 517 tokens, 10.7 s: 'Looking at the bar chart:\n\n- **Highest bar**: **Thursday (Thu)** with a va
+right follow-up: 347 of 365 cached, 0.9 s: 'Based on the image, the invoice is due on **17 March**.'
+all right
+
+# Round 2, in reverse order
+== llama.cpp 13:40:21
+1k: warm-up, run 1: read 134.4 write 25.2
+4k: warm-up, run 1: read 133.1 write 28.3
+temperature 0: 1500 tokens, 26.1 tok/s, 823 of 2004 drafts right
+right text: 333 tokens, 6.2 s: 'Invoice 48213\n\nDue: 17 March\n\nTotal: $1,294.50' 
+right shapes: 336 tokens, 6.6 s: 'Based on the image, here are the shapes, their colours, and their locations:
+right chart: 517 tokens, 10.0 s: 'Looking at the bar chart:\n\n- **Highest bar**: **Thursday (Thu)** with a va
+right follow-up: 347 of 365 cached, 0.8 s: 'Based on the image, the invoice is due on **17 March**.'
+all right
+== torc 13:45:51
+1k: warm-up, run 1: read 160.1 write 24.5
+4k: warm-up, run 1: read 170.2 write 24.9
+temperature 0: 1500 tokens, 26.6 tok/s, 0 of 0 drafts right
+right text: 333 tokens, 4.3 s: 'Invoice 48213\n\nDue: 17 March\n\nTotal: $1,294.50' 
+right shapes: 336 tokens, 8.9 s: 'Here is a description of each shape, its colour, and its location in the ima
+right chart: 517 tokens, 8.1 s: 'Based on the bar chart:\n\n- **Highest bar**: **Thursday (Thu)** with a value
+right follow-up: 0 of 365 cached, 3.9 s: 'According to the invoice, it is due on **17 March**.'
+all right
+== a16 13:50:08
+1k: warm-up, run 1: read 596.7 write 58.3
+4k: warm-up, run 1: read 336.1 write 53.2
+temperature 0: 1500 tokens, 48.2 tok/s, 747 of 1525 drafts right
+right text: 333 tokens, 2.0 s: 'Invoice 48213\n\nDue: 17 March\n\nTotal: $1,294.50' 
+right shapes: 336 tokens, 3.8 s: 'Here is a description of each shape, its colour, and its location in the ima
+right chart: 517 tokens, 3.0 s: 'Looking at the bar chart:\n\n- **Highest bar**: **Thursday (Thu)** with a val
+right follow-up: 343 of 360 cached, 0.3 s: 'It is due on **17 March**.'
+all right
+
+# a16 alone afterwards, the same build, 128k context, its first read after the start 328 tok/s
+4k: warm-up, run 1: read 604.8 write 47.0, run 2: read 608.4 write 58.3, run 3: read 611.5 write 53.8
+1k: warm-up, run 1: read 615.8 write 60.7, run 2: read 638.7 write 56.5, run 3: read 627.8 write 59.0
+4k: warm-up, run 1: read 615.2 write 53.3, run 2: read 617.2 write 57.6, run 3: read 607.5 write 56.5
+1k: warm-up, run 1: read 632.5 write 62.6, run 2: read 625.6 write 55.8, run 3: read 630.7 write 61.1
+temperature 0: 1500 tokens, 53.4 tok/s, 689 of 1208 drafts right

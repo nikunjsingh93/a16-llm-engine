@@ -1,0 +1,18 @@
+# Settings of the A16 engine. Change a number, save, close the engine's window and start it again.
+# A line that starts with # is a comment.
+
+# The longest chat, in tokens: 32k, 64k, 128k or any number from 2048 to 262144 (256k).
+# A longer one needs more memory once a chat fills it: about 24 GB at 32k, 30 GB at 128k. Above 128k is not tested.
+ctx = 128k
+
+# The address: http://127.0.0.1:<port>
+port = 8190
+
+# The most tokens a picture may take (64 to 4096). More shows finer detail and takes longer.
+most = 1024
+
+# Pictures: remove the # from the next line to turn them off and save the vision file's loading.
+# mmproj = off
+
+# Tokens guessed ahead when writing, 0 to 3. 3 is the fastest here.
+drafts = 3

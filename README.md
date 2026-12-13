@@ -6,8 +6,25 @@ an OpenAI-style API are built in, and both take pictures.
 
 ## Speed
 
-Compared with [ToRc](https://github.com/Rendeverance/ToRc) v0.1.12 (CPU + GPU + NPU settings) on the same laptop, the same
-weights, client and prompts. The two ran in turn, two rounds each, on AC power. Tokens a second:
+Against [ToRc](https://github.com/Rendeverance/ToRc) v0.1.12 (CPU, GPU and NPU) and
+[llama.cpp](https://github.com/ggml-org/llama.cpp) b13171 of 11 December 2026 (CPU, 18 threads reading and 12 writing, with its
+`draft-mtp` drafting), on the same laptop with the same weights, client and prompts, one engine at a time. Two short rounds, the
+second in reverse order. Tokens a second, round 1 / round 2:
+
+| | llama.cpp | ToRc | this engine |
+|---|---|---|---|
+| Reading, 1k prompt | 131 / 134 | 121 / 160 | **509 / 597** |
+| Reading, 4k prompt | 127 / 133 | 106 / 170 | **342 / 336** |
+| Writing, five chat prompts | 25 / 26 | 25 / 27 | **29 / 48** |
+| A question about a picture with text, seconds | 6.2 / 6.2 | 5.8 / 4.3 | **3.0 / 2.0** |
+| Four questions about pictures | all right | all right | all right |
+
+These rounds show this engine and ToRc below what they reach otherwise; why round 1 was the slower one is not known.
+Right after another
+engine has filled the memory, this one's 14 GB lookup table has to come back from the SSD. On its own straight afterwards, the same
+build read 1k and 4k prompts at **605–639** and wrote the same chat prompts at **53** (its first read after the start: 328).
+
+A longer comparison with ToRc the night before, five prompt sizes and ten chat prompts, two rounds in turn:
 
 | | ToRc | this engine |
 |---|---|---|
@@ -15,18 +32,9 @@ weights, client and prompts. The two ran in turn, two rounds each, on AC power. 
 | Writing, benchmark texts | 24–28 | **46–65** |
 | Writing, ten ordinary chat prompts | 26 | **55** |
 
-Writing without drafts runs at about 35. Every run is in [results/a16-vs-torc.txt](results/a16-vs-torc.txt).
-
-**llama.cpp** (release b13171, 11 December 2026, the same GGUF). These are short runs made to find its best settings, not yet
-a comparison in turn with the two above, which is still to be done (`scripts/compare.sh`):
-
-| | Reading, 1,024 tokens | Writing |
-|---|---|---|
-| CPU, 18 threads reading, 12 writing | 133 | 25 |
-| the same with its drafting (`draft-mtp`), ten replies to chat prompts | | 20–26 |
-| GPU (Adreno, OpenCL) | 336 | 4.4 |
-
-The GPU run printed internal errors of the driver's, and its replies were not checked.
+Every run is in [results/three-engines.txt](results/three-engines.txt) and [results/a16-vs-torc.txt](results/a16-vs-torc.txt).
+Writing without drafts runs at about 35. llama.cpp on the GPU (OpenCL) read 336 and wrote 4.4 tokens a second in one short run that
+printed internal errors of the driver's; its replies were not checked.
 
 **Long context.** A 128k context (`ctx=131072`) does not slow an 8k prompt: 581–618 reading and 54–55 writing. A prompt of
 125,001 tokens was read at 470 and answered at 41.5, and three of the four notes hidden in it were given rightly
@@ -36,7 +44,7 @@ before the part of the reply that was kept ended; a follow-up began after 0.2 s.
 **Pictures.** A 1024 x 768 picture takes about 1.3 s to encode (768 tokens), after which it is read like text. ToRc's vision tool
 takes about 7 s for the same one.
 
-Accuracy is close to ToRc's, slightly behind it. Both are compared with the same model without 8-bit rounding, over 600 tokens
+Accuracy is close to ToRc's, slightly behind it; llama.cpp's was not measured. Both are compared with the same model without 8-bit rounding, over 600 tokens
 (top-1 is how often the likeliest next token is the same; KL is the distance, lower is better):
 
 | | ToRc | this engine |
@@ -78,12 +86,14 @@ Then start it and open <http://127.0.0.1:8190> after about 20 seconds:
 .\start.cmd
 ```
 
-Ctrl+C stops it. Options go after the command: `.\start.cmd ctx=65536 drafts=0`.
+Ctrl+C stops it. **To change the context length, port and so on, edit [settings.txt](settings.txt)** and start it again. Numbers
+may be written as `128k`; a wrong line is named and nothing starts. Options can also go after the command, and win over the file:
+`.\start.cmd ctx=65536 drafts=0`.
 
 | Option | Default | |
 |---|---|---|
 | `port=` | 8190 | |
-| `ctx=` | 32768 | the longest chat, in tokens (tested up to 131072) |
+| `ctx=` | 128k in settings.txt, else 32768 | the longest chat, in tokens, up to 262144 (tested up to 131072) |
 | `drafts=` | 3 | the most tokens guessed ahead when writing; 0 turns drafting off |
 | `mmproj=` | the `mmproj*` file beside the model | the vision file; `off` for none |
 | `most=` | 1024 | the most tokens a picture may take (64 to 4096); larger pictures are scaled down |
@@ -126,7 +136,7 @@ In Git Bash. The scripts find the model by `A16_MODEL`.
 | `python scripts/longchat.py` | the running server: recall in 16,000 tokens, kept state, a client that leaves |
 | `python scripts/pictures.py` | the running server: questions about pictures it makes (needs Pillow) |
 | `python scripts/vision-check.py` | the vision tower against a numpy version (needs numpy and Pillow) |
-| `bash scripts/compare.sh` | this engine, ToRc and llama.cpp in turn (not run to its end yet) |
+| `bash scripts/compare.sh` | this engine, ToRc and llama.cpp in turn: over an hour, or a quarter of one with `QUICK=1` |
 
 ## Limits
 

@@ -7,11 +7,13 @@ Agent: Claude Code (Opus 5.5)
 
 ## Current State
 
-The engine, server and chat page work, now with pictures and a tested 128k context. The comparison with llama.cpp is unfinished:
-the owner asked to stop it for now.
+The engine, server and chat page work, with pictures, a tested 128k context, and streamed tool calls for agents' apps. The three
+engines have been compared in two short rounds.
 
 ## Recently Completed
 
+- `settings.txt` for the context length, port, pictures and drafts.
+- The comparison of this engine, ToRc and llama.cpp: `results/three-engines.txt`, README, FINDINGS.
 - For agents' apps (JoltDesk): calls streamed as they are written, thinking levels, context and pictures in `/v1/models`, reading
   progress with the cached count, ids unique to each call, chats kept in spite of its permission note. Test: `scripts/agent.py`.
 - Pictures: `src/vision.rs` (the tower), `src/image.rs` (decoding), pictures as token ids in `State`, the API and the chat page.
@@ -26,13 +28,19 @@ New: `src/vision.rs`, `src/image.rs`, `scripts/pictures.py`, `scripts/vision-che
 
 ## Work in Progress
 
-The three-way comparison. `scripts/compare.sh` was started and stopped in its first minutes; no results came of it. The README
-shows ToRc's numbers from the night before and llama.cpp's tuning runs, and says so.
+None.
 
 ## Known Issues
 
 No known bugs. Not tested: battery power, other Qwen4-35B-A3B files, many clients at once. Accuracy on text is slightly below
 ToRc's (KL 0.096 against 0.079 on short text, 0.086 against 0.064 past position 3,000).
+
+## Verification, settings and comparison (2026-12-13)
+
+- `cargo test --release`: 6 pass. Started from `settings.txt` with 64k, another port and no pictures: all taken; `ctx = lots`: named, not
+  started; the file as published: 128k with pictures.
+- `QUICK=1 scripts/compare.sh` in both orders. The long version has not been run with three engines.
+- Open: why round 1 was slow (see FINDINGS).
 
 ## Verification, calls and progress (2026-12-13)
 
@@ -74,8 +82,8 @@ Earlier in the same session, with the same engine code:
 
 1. Other quantizations, Unsloth's UD-Q4_K_M first: it needs IQ4_NL for the n-gram table, IQ4_XS experts, and Q5_K and BF16 dense
    tensors. The owner has been asked.
-2. Run `QUICK=1 scripts/compare.sh` (about a quarter of an hour; over an hour without QUICK; on AC power, nothing else running), save it in `results/`, and replace the
-   README's tables with one for all three. ToRc needs the model converted first (`torc convert-gguf`, about a minute, 36 GB).
+2. If better numbers are wanted: `scripts/compare.sh` without QUICK (over an hour, AC power, nothing else running). ToRc needs the
+   model converted first (`torc convert-gguf`, about a minute, 36 GB).
 3. Check llama.cpp's replies on the GPU before quoting its speed there as usable.
 4. Try the speed ideas at the end of `docs/FINDINGS.md`, one at a time, with `accuracy.sh` after each.
 5. Later, as the owner wishes: a version for the Galaxy S26 Ultra. Memory is the main obstacle (24 GB here), and the kernels

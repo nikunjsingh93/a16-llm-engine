@@ -78,6 +78,14 @@ Its server on the ten-reply writing test: 18.8 and 24.9 without drafts (greedy, 
 The greedy runs came first after each start, so they include a cold start. The GPU run printed "Internal assertion error" while
 building its programs; its replies were not checked.
 
+**Against this engine and ToRc** (two short rounds, [results/three-engines.txt](../results/three-engines.txt)): llama.cpp reads at
+127–134 and writes at 25–26, ToRc 106–170 and 25–27, this engine 336–597 and 29–48. All three answered the picture questions rightly.
+llama.cpp's numbers hardly moved between the rounds; the other two's did. What was checked about that:
+- Not the code: the same build alone a few minutes later read 605–639 and wrote 53.
+- Its first read after a start was 328, the next 605. Another engine's 36 GB push the n-gram table out of the system's file
+  cache, and rows then come from the SSD while a thread also reads the table back in. That fits the slow 4k reads.
+- Round 1's slow writing (29; passes went from 37 to 78 ms during the run) is not explained. Heat or the laptop's other use are guesses.
+
 ## Accuracy
 
 The reference is the same model with the GGUF's weights in f32 and no 8-bit rounding (`tools/exact` with `hp=2`; keys and

@@ -20,10 +20,65 @@ use model::*;
 use std::time::Instant;
 
 fn arg(k: &str) -> Option<String> {
-    std::env::args().find_map(|a| a.strip_prefix(&format!("{k}=")).map(|s| s.to_string()))
+    let given = std::env::args().find_map(|a| a.strip_prefix(&format!("{k}=")).map(|s| s.to_string()));
+    given.or_else(|| SETTINGS.get()?.iter().find(|x| x.0 == k).map(|x| x.1.clone()))
 }
 fn num(k: &str, d: usize) -> usize {
-    arg(k).and_then(|v| v.parse().ok()).unwrap_or(d)
+    arg(k).and_then(|v| number(&v)).unwrap_or(d)
+}
+/// The settings file's lines; what the command line says goes before them.
+static SETTINGS: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+/// 131072, 131,072 or 128k
+fn number(v: &str) -> Option<usize> {
+    let v = v.trim().replace([',', '_'], "").to_ascii_lowercase();
+    match v.strip_suffix('k') {
+        Some(k) => k.trim().parse::<usize>().ok()?.checked_mul(1024),
+        None => v.parse().ok(),
+    }
+}
+/// Lines of name = value; # starts a comment. A wrong line is an error that names it.
+fn settings(text: &str) -> Result<Vec<(String, String)>, String> {
+    let mut o = vec![];
+    for (i, l) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+        let l = l.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let bad = |why: &str| format!("line {}: {l}\n  {why}", i + 1);
+        let (k, v) = l.split_once('=').ok_or_else(|| bad("write it as name = value"))?;
+        let (k, v) = (k.trim().to_ascii_lowercase(), v.split('#').next().unwrap().trim().trim_matches('"'));
+        let within = match k.as_str() {
+            "ctx" => 2048..=262144,
+            "port" => 1..=65535,
+            "drafts" => 0..=3,
+            "most" => 64..=4096,
+            "block" => 256..=4096,
+            "pt" | "dt" => 1..=18,
+            "mmproj" => {
+                o.push((k, v.to_string()));
+                continue;
+            }
+            _ => return Err(bad("no such setting (ctx, port, mmproj, most, drafts, block, pt, dt)")),
+        };
+        if !number(v).is_some_and(|n| within.contains(&n)) {
+            return Err(bad(&format!("this takes a number from {} to {}", within.start(), within.end())));
+        }
+        o.push((k, v.to_string()));
+    }
+    Ok(o)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn settings_files() {
+        let x = settings("\u{feff}# a\r\n\r\nCTX = 64k # longest chat\r\nport=8190\r\nmmproj = off\r\n").unwrap();
+        assert_eq!(x.iter().map(|x| (x.0.as_str(), x.1.as_str())).collect::<Vec<_>>(), [("ctx", "64k"), ("port", "8190"), ("mmproj", "off")]);
+        assert_eq!([number("64k"), number("131,072"), number("12 k"), number("x"), number("")], [Some(65536), Some(131072), Some(12288), None, None]);
+        for bad in ["ctx", "ctx=", "ctx=lots", "ctx=10", "ctx=9999k", "contxt=4096", "port=0"] {
+            assert!(settings(bad).is_err(), "{bad}");
+        }
+    }
 }
 fn prof(b: &Buf, n: usize) {
     let t: Vec<_> =
@@ -38,7 +93,7 @@ fn top(l: &[f32]) -> u32 {
 /// a16 pool: a test of the threads; a16 kern: the kernels' speed
 /// a16 tok <model.gguf> text=<file> out=<int32 file>: tokens of a text
 /// a16 see <mmproj.gguf> image=<file> [out=<f32 file>] [most=1024] [rounds=3]: the vision tower alone
-/// a16 serve <model.gguf> [port=8190] [ctx=32768] [mmproj=<file>|off] [most=1024]: the server and chat page
+/// a16 serve <model.gguf> [settings=<file>] [port=8190] [ctx=32768] [mmproj=<file>|off] [most=1024]: the server and chat page
 /// a16 run <model.gguf> tokens=<int32 file> [n=] [block=] [gen=] [rounds=] [dt=] [pt=] [dump= from= step=]
 /// The vision file: the one named, or the one beside the model.
 fn eye(model: &std::path::Path) -> Option<vision::Tower> {
@@ -98,6 +153,13 @@ fn main() {
     }
     let path = std::env::args().nth(2).expect("a16 run <first.gguf> tokens=<file>");
     if std::env::args().nth(1).as_deref() == Some("serve") {
+        if let Some(f) = arg("settings") {
+            let r = std::fs::read_to_string(&f).map_err(|e| e.to_string()).and_then(|x| settings(&x));
+            let _ = SETTINGS.set(r.unwrap_or_else(|e| {
+                eprintln!("{f}, {e}");
+                std::process::exit(1)
+            }));
+        }
         let p = path.clone();
         // the tokenizer needs no model: read beside it
         let tk = std::thread::spawn(move || tok::Tok::new(&gguf::Gguf::open(std::path::Path::new(&p))));

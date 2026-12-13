@@ -78,6 +78,9 @@ reads it once into the system's file cache (`A16_WARM=0` turns that off).
 
 With a 131,072 context the keys and values take up to about 4 GB more.
 
+**Settings**: `settings.txt`, given as `settings=<file>` by `start.cmd`, is checked line by line (`settings` in `main.rs`; a new
+setting needs its range there). The command line wins over it.
+
 **Environment**: `A16_MODEL` (scripts and `start.cmd`), `A16_WARM`, `TWO` (which second int8 planes are on; default 7, all).
 
 ## Development Commands
@@ -130,6 +133,8 @@ Approaches that failed:
 
 Environment:
 - Linker error 1104 means the path is too long.
+- Measuring right after another engine ran gives low numbers: the n-gram table must come back from the SSD. Read the prompt once or
+  twice first, and run engines in both orders.
 - In standby everything stops; a test that "hangs" may just have slept. Check the power log.
 - `panic = "abort"`: a panic anywhere ends the server.
 - The exact reference is an early copy of the engine; changes to the model's maths have to be made in both.
