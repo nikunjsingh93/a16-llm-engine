@@ -2,7 +2,7 @@
 
 An LLM inference engine written from scratch in Rust for exactly **one model on one machine**: Qwen4-35B-A3B at Q4, on
 an ASUS Zenbook A16 (Snapdragon X2 Elite Extreme, 48 GB). It runs on the CPU only and has no dependencies. A chat page and
-an OpenAI-style API are built in.
+an OpenAI-style API are built in, and both take pictures.
 
 ## Speed
 
@@ -16,7 +16,25 @@ weights, client and prompts. The two ran in turn, two rounds each, on AC power. 
 | Writing, ten ordinary chat prompts | 26 | **55** |
 
 Writing without drafts runs at about 35. Every run is in [results/a16-vs-torc.txt](results/a16-vs-torc.txt).
-There is no comparison with llama.cpp: the copy at hand did not know this model's tokenizer and could not load it.
+
+**llama.cpp** (release b13171, 11 December 2026, the same GGUF). These are short runs made to find its best settings, not yet
+a comparison in turn with the two above, which is still to be done (`scripts/compare.sh`):
+
+| | Reading, 1,024 tokens | Writing |
+|---|---|---|
+| CPU, 18 threads reading, 12 writing | 133 | 25 |
+| the same with its drafting (`draft-mtp`), ten replies to chat prompts | | 20–26 |
+| GPU (Adreno, OpenCL) | 336 | 4.4 |
+
+The GPU run printed internal errors of the driver's, and its replies were not checked.
+
+**Long context.** A 128k context (`ctx=131072`) does not slow an 8k prompt: 581–618 reading and 54–55 writing. A prompt of
+125,001 tokens was read at 470 and answered at 41.5, and three of the four notes hidden in it were given rightly
+before the part of the reply that was kept ended; a follow-up began after 0.2 s. That took about
+30 GB of memory.
+
+**Pictures.** A 1024 x 768 picture takes about 1.3 s to encode (768 tokens), after which it is read like text. ToRc's vision tool
+takes about 7 s for the same one.
 
 Accuracy is close to ToRc's, slightly behind it. Both are compared with the same model without 8-bit rounding, over 600 tokens
 (top-1 is how often the likeliest next token is the same; KL is the distance, lower is better):
@@ -32,11 +50,12 @@ How it works, what was tried, and what the numbers do and don't show: [docs/FIND
 
 - A Snapdragon X2 Elite Extreme laptop (18 cores, SME, i8mm) with 48 GB, running Windows 11. The thread layout is fixed to
   this chip. It will not run on x86, and other ARM chips are untested.
-- About 24 GB of free memory and 39 GB of disk, on an SSD.
+- About 24 GB of free memory (30 GB for a full 128k context) and 39 GB of disk, on an SSD.
 - The model as GGUF in two parts. It was made and tested with
   `Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf` and its second part (the "Atomic" Q4_K_M). The model is not
   in this repository. Other Qwen4-35B-A3B files work only if their tensors have the types described in
   [.ai/PROJECT.md](.ai/PROJECT.md).
+- For pictures, its vision file, `mmproj-Qwen4-35B-A3B-F16.gguf`, in the same folder. Without it the engine reads text only.
 - To build: [Rust](https://rustup.rs) for `aarch64-pc-windows-msvc` and the Visual Studio C++ build tools for ARM64.
 
 ## Run it
@@ -64,8 +83,10 @@ Ctrl+C stops it. Options go after the command: `.\start.cmd ctx=65536 drafts=0`.
 | Option | Default | |
 |---|---|---|
 | `port=` | 8190 | |
-| `ctx=` | 32768 | the longest chat, in tokens (tested up to about 16,000) |
+| `ctx=` | 32768 | the longest chat, in tokens (tested up to 131072) |
 | `drafts=` | 3 | the most tokens guessed ahead when writing; 0 turns drafting off |
+| `mmproj=` | the `mmproj*` file beside the model | the vision file; `off` for none |
+| `most=` | 1024 | the most tokens a picture may take (64 to 4096); larger pictures are scaled down |
 | `block=` | 2048 | tokens read at a time |
 | `pt=`, `dt=` | 18, 12 | threads for reading and for writing |
 
@@ -82,7 +103,11 @@ $body = @{ messages = @(@{ role = "user"; content = "Why is the sky blue?" }); r
 (Invoke-RestMethod http://127.0.0.1:8190/v1/chat/completions -Method Post -ContentType application/json -Body $body).choices[0].message.content
 ```
 
-It answers this computer only, text only, one reply at a time (others wait).
+Pictures are JPEG or PNG, sent in the message as OpenAI's `image_url` parts holding the data itself
+(`data:image/png;base64,...`); web addresses and file paths are refused. The chat page takes them by button, paste or drop, in any
+format the browser reads.
+
+It answers this computer only, one reply at a time (others wait).
 
 ## Tests
 
@@ -90,23 +115,27 @@ In Git Bash. The scripts find the model by `A16_MODEL`.
 
 | | |
 |---|---|
+| `cargo test --release` | picture decoding against Pillow, broken files, picture sizes |
 | `target/release/a16.exe pool` | the threads, a minute of small jobs |
 | `bash scripts/accuracy.sh` | accuracy against arithmetic without rounding; needs `tools/exact` built |
 | `bash scripts/speed.sh` | speed without the server |
 | `python scripts/api.py` | the running server: follow-ups, code, thinking, tools |
 | `python scripts/longchat.py` | the running server: recall in 16,000 tokens, kept state, a client that leaves |
-| `bash scripts/compare.sh` | speed against ToRc, in turn |
+| `python scripts/pictures.py` | the running server: questions about pictures it makes (needs Pillow) |
+| `python scripts/vision-check.py` | the vision tower against a numpy version (needs numpy and Pillow) |
+| `bash scripts/compare.sh` | this engine, ToRc and llama.cpp in turn (not run to its end yet) |
 
 ## Limits
 
-- One model, one machine. No images, no batching of several users.
+- One model, one machine. No video or sound, no batching of several users.
 - It is new: one serious bug was found and fixed on its first day (see the findings), and there may be more.
-- Not tested: chats past about 16,000 tokens, battery power.
+- Not tested: battery power. Interlaced PNGs and CMYK JPEGs are refused by the API, and a photo's rotation mark is ignored there
+  (the chat page handles both).
 
 ## Credits
 
 The model is Qwen's. ToRc was the reference for correctness and speed, and reading its source gave the tokenizer's and the
-chat format's details. One data table comes from llama.cpp: see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). The engine
+chat format's details. The picture decoder is adapted from ToRc's, and one data table comes from llama.cpp: see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). The engine
 was written by Claude (Anthropic) in Claude Code, at the request of the repository's owner.
 
 ## License

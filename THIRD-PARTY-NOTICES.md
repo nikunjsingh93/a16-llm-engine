@@ -77,7 +77,34 @@ authorization of the copyright holder.
 ## ToRc (MIT or Apache-2.0)
 
 https://github.com/Rendeverance/ToRc. `src/tok.rs` and `src/chat.rs` were written after reading its tokenizer and Qwen4 chat
-format, and the test texts are from its benchmark. No ToRc code is needed to build or run this engine.
+format, and the test texts are from its benchmark. `src/image.rs` (JPEG and PNG decoding, resizing) is ToRc's
+`model/src/vision/pixel.rs`, changed here: transparency, more PNG kinds, interpolated JPEG colour, and single-component
+scans of progressive JPEGs. Its resizing follows llama.cpp's `resize_pillow` (license above). `src/vision.rs` is new code;
+ToRc's tower was read for its details. Used under the MIT license:
+
+```
+MIT License
+
+Copyright (c) 2026 Rendeverance
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
 
 ## Texts
 

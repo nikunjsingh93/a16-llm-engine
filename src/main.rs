@@ -3,6 +3,7 @@ mod attn;
 mod chat;
 mod delta;
 mod gguf;
+mod image;
 mod json;
 mod kern;
 mod load;
@@ -13,6 +14,7 @@ mod serve;
 mod sys;
 mod tok;
 mod uniflags;
+mod vision;
 use load::{Model, VOCAB};
 use model::*;
 use std::time::Instant;
@@ -35,8 +37,40 @@ fn top(l: &[f32]) -> u32 {
 /// a16 kl <tokens> <reference.f32> <logits.f32>: how far one dump of logits is from another
 /// a16 pool: a test of the threads; a16 kern: the kernels' speed
 /// a16 tok <model.gguf> text=<file> out=<int32 file>: tokens of a text
-/// a16 serve <model.gguf> [port=8190] [ctx=32768]: the server and chat page
+/// a16 see <mmproj.gguf> image=<file> [out=<f32 file>] [most=1024] [rounds=3]: the vision tower alone
+/// a16 serve <model.gguf> [port=8190] [ctx=32768] [mmproj=<file>|off] [most=1024]: the server and chat page
 /// a16 run <model.gguf> tokens=<int32 file> [n=] [block=] [gen=] [rounds=] [dt=] [pt=] [dump= from= step=]
+/// The vision file: the one named, or the one beside the model.
+fn eye(model: &std::path::Path) -> Option<vision::Tower> {
+    let p = match arg("mmproj") {
+        Some(p) if p == "off" => return None,
+        Some(p) => p.into(),
+        None => {
+            let d = std::fs::read_dir(model.parent()?).ok()?;
+            let mut v: Vec<_> = d.flatten().map(|e| e.path()).collect();
+            v.retain(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("mmproj")));
+            v.sort();
+            v.into_iter().next()?
+        }
+    };
+    vision::Tower::open(&p).map_err(|e| eprintln!("no pictures: {e}")).ok()
+}
+fn see() {
+    vision::test();
+    let t = vision::Tower::open(std::path::Path::new(&std::env::args().nth(2).unwrap())).unwrap();
+    let p = image::decode(&std::fs::read(arg("image").unwrap()).unwrap()).unwrap();
+    let (w, h) = vision::fit(p.w, p.h, num("most", 1024));
+    println!("{} x {} read at {w} x {h}: {} tokens", p.w, p.h, w * h / vision::CELL / vision::CELL);
+    let (p, pool) = (p.resize(w, h), pool::Pool::new(18));
+    for _ in 0..num("rounds", 3) {
+        let i = Instant::now();
+        let v = t.see(&pool, num("pt", 18), &p);
+        println!("{:.3} s", i.elapsed().as_secs_f64());
+        if let Some(o) = arg("out") {
+            std::fs::write(o, v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        }
+    }
+}
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("kern") {
         return kbench();
@@ -59,6 +93,9 @@ fn main() {
         std::fs::write(arg("out").unwrap(), v.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
         return;
     }
+    if std::env::args().nth(1).as_deref() == Some("see") {
+        return see();
+    }
     let path = std::env::args().nth(2).expect("a16 run <first.gguf> tokens=<file>");
     if std::env::args().nth(1).as_deref() == Some("serve") {
         let p = path.clone();
@@ -66,7 +103,9 @@ fn main() {
         let tk = std::thread::spawn(move || tok::Tok::new(&gguf::Gguf::open(std::path::Path::new(&p))));
         let md: &'static Model = Box::leak(Box::new(Model::load(std::path::Path::new(&path))));
         let c = run::Conf { pt: num("pt", 18), dt: num("dt", 12), block: num("block", 2048), drafts: num("drafts", 3) };
-        return serve::serve(md, &tk.join().unwrap(), c, num("ctx", 32768), num("port", 8190) as u16);
+        let eye = eye(std::path::Path::new(&path));
+        let most = num("most", 1024).clamp(64, model::CELLS as usize);
+        return serve::serve(md, &tk.join().unwrap(), c, num("ctx", 32768), num("port", 8190) as u16, eye, most);
     }
     let t = Instant::now();
     let md: &'static Model = Box::leak(Box::new(Model::load(std::path::Path::new(&path))));

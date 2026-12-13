@@ -31,7 +31,31 @@ const SSM: usize = 32 * 128 * 128;
 /// attention layers, the draft block's included
 const NA: usize = 11;
 
+/// Token ids from PIC on stand for a picture's rows: PIC + picture * CELLS + row. So a prompt with another picture is
+/// another prompt, and nothing read for the first is taken for the second.
+pub const PIC: u32 = 1 << 31;
+pub const CELLS: u32 = 1 << 12;
+/// A picture as the vision tower read it: nx by ny rows of D.
+pub struct Pic {
+    pub id: u32,
+    pub nx: usize,
+    pub ny: usize,
+    pub rows: Vec<f32>,
+    /// the pixels it was read from
+    pub of: crate::image::Pixmap,
+}
+/// Where a picture stands in st.toks: from token `at` on, `n` rows `nx` wide, at positions from `pos` on; the token
+/// after it has position `next`.
+struct Span {
+    at: usize,
+    n: usize,
+    nx: usize,
+    pos: usize,
+    next: usize,
+}
 pub struct State {
+    pub pics: Vec<Pic>,
+    spans: Vec<Span>,
     pub cap: usize,
     pub toks: Vec<u32>,
     pub pos: usize,
@@ -57,6 +81,8 @@ impl State {
     pub fn new(cap: usize) -> State {
         let cap = cap.div_ceil(64) * 64;
         State {
+            pics: vec![],
+            spans: vec![],
             cap,
             toks: vec![],
             pos: 0,
@@ -70,6 +96,29 @@ impl State {
             ng: P::new(RING * D4),
             log: P::new(30 * SMALL * (D4 + 64)),
             spec: false,
+        }
+    }
+    /// Finds the pictures in st.toks.
+    pub fn look(&mut self) {
+        self.spans.clear();
+        let mut i = 0;
+        while let Some(k) = self.toks[i..].iter().position(|&t| t >= PIC) {
+            let at = i + k;
+            let id = (self.toks[at] - PIC) / CELLS;
+            let n = self.toks[at..].iter().take_while(|&&t| t >= PIC && (t - PIC) / CELLS == id).count();
+            let p = self.pics.iter().find(|p| p.id == id).expect("a picture that was not read");
+            let pos = self.place(at)[0];
+            self.spans.push(Span { at, n, nx: p.nx, pos, next: pos + p.nx.max(p.ny) });
+            i = at + n;
+        }
+    }
+    /// The position of token p for the rotary embedding: time, height and width. They are all p in a text; in a
+    /// picture time stands still, and after it they go on from its longer side.
+    fn place(&self, p: usize) -> [usize; 3] {
+        match self.spans.iter().rev().find(|s| s.at <= p) {
+            None => [p; 3],
+            Some(s) if p < s.at + s.n => [s.pos, s.pos + (p - s.at) / s.nx, s.pos + (p - s.at) % s.nx],
+            Some(s) => [s.next + p - s.at - s.n; 3],
         }
     }
     /// A copy of what can't be rewound (about 66 MB): the recurrent states, and the n-gram layer's last rows. The rest is
@@ -310,7 +359,7 @@ impl Lap<'_> {
 
 thread_local! { static SCR: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) }; }
 /// This thread's scratch space (64-byte aligned).
-fn scratch<R>(bytes: usize, f: impl FnOnce(*mut u8) -> R) -> R {
+pub fn scratch<R>(bytes: usize, f: impl FnOnce(*mut u8) -> R) -> R {
     SCR.with(|s| {
         let mut s = s.borrow_mut();
         if s.len() < bytes + 64 {
@@ -666,7 +715,9 @@ fn attn(
     let (kc, vc) = (P(st.k.at(ai * 2 * cap * HD)), P(st.v.at(ai * 2 * cap * HD)));
     let (ir, ip) = (P(st.ir.at(ai * cap * 128)), P(st.ip.at(ai * (cap / POOL + 1) * 128)));
     let cs = |p: usize| -> Cs {
-        let t: [f32; 32] = std::array::from_fn(|i| p as f32 * md.freq[i]);
+        // (11 pairs turn with the time, 11 with the height and 10 with the width)
+        let p = st.place(p);
+        let t: [f32; 32] = std::array::from_fn(|i| p[i / 11] as f32 * md.freq[i]);
         (t.map(f32::cos), t.map(f32::sin))
     };
     let (ng, gs) = groups(n);
@@ -1039,13 +1090,17 @@ unsafe fn expert_batch(sme: bool, m: &Moe, b: &Buf, j: &Job, tok: impl Fn(u32) -
     })
 }
 
+/// <|image_pad|>
+const IMAGE_PAD: i64 = 248056;
 impl Ngram {
     /// The byte offsets of the 16 table rows for the token at p: hashes of the last 2 and the last 3 tokens.
     fn rows(&self, tk: &[u32], p: usize) -> [usize; 16] {
-        let mut c = [tk[p] as i64, 0, 0];
+        // all rows of a picture are one token here
+        let id = |p: usize| if tk[p] >= PIC { IMAGE_PAD } else { tk[p] as i64 };
+        let mut c = [id(p), 0, 0];
         let mut cut = false;
         for s in 1..3 {
-            let t = if s <= p { tk[p - s] as i64 } else { -1 };
+            let t = if s <= p { id(p - s) } else { -1 };
             cut |= t < 0 || t == self.eos;
             c[s] = if cut { self.eos } else { t };
         }
@@ -1106,7 +1161,11 @@ fn ngram(th: &Th, md: &Model, b: &Buf, st: &State, pos0: usize, n: usize, lp: &m
     });
     lp.lap(10);
 }
-unsafe fn embed(md: &Model, t: u32, o: &mut [f32]) {
+unsafe fn embed(md: &Model, st: &State, t: u32, o: &mut [f32]) {
+    if t >= PIC {
+        let (id, r) = ((t - PIC) / CELLS, ((t - PIC) % CELLS) as usize);
+        return o.copy_from_slice(&st.pics.iter().find(|p| p.id == id).unwrap().rows[r * D..][..D]);
+    }
     const RB: usize = D / 32 * 34;
     unsafe { gguf::row(8, std::slice::from_raw_parts(md.embd.at(t as usize * RB), RB), o) }
 }
@@ -1152,7 +1211,7 @@ pub fn forward(pool: &Pool, nt: usize, md: &Model, st: &mut State, b: &Buf, n: u
     pool.run(nt, &|th: &Th| {
         let mut lp = Lap { t: std::time::Instant::now(), b, on: th.id == 0 };
         th.each(n, |t| unsafe {
-            embed(md, s.toks[pos0 + t], b.res.sl(t * D4, D));
+            embed(md, s, s.toks[pos0 + t], b.res.sl(t * D4, D));
             for k in 1..4 {
                 std::ptr::copy_nonoverlapping(b.res.at(t * D4), b.res.at(t * D4 + k * D), D);
             }
@@ -1222,7 +1281,7 @@ pub fn draft(
         th.each(n, |t| unsafe {
             let mut c = [0f32; 2 * D];
             let mut e = [0f32; D];
-            embed(md, toks[t], &mut e);
+            embed(md, st, toks[t], &mut e);
             rms(c.as_mut_ptr(), e.as_ptr(), m.enorm.as_ptr(), D);
             for s in 0..4 {
                 rms(c.as_mut_ptr().add(D), b.res.at(t * D4 + s * D), m.hnorm.as_ptr().add(s * D), D);

@@ -76,7 +76,7 @@ impl Gguf {
                 for x in d.iter_mut().take(nd as usize) { *x = r.u64() as usize; }
                 let ty = r.u32();
                 let off = r.u64() as usize;
-                v.push((n, T { part: i, off, ty, cols: d[0], rows: d[1], n3: d[2] }));
+                v.push((n, T { part: i, off, ty, cols: d[0], rows: d[1], n3: d[2] * d[3] }));
             }
             let base = r.i.div_ceil(32) * 32;
             for (n, mut t) in v { t.off += base; g.t.insert(n, t); }
@@ -100,6 +100,7 @@ impl Gguf {
             0 => d.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect(),
             30 => d.chunks_exact(2).map(|c| f32::from_bits((u16::from_le_bytes(c.try_into().unwrap()) as u32) << 16)).collect(),
             8 => { let mut o = vec![0.0; t.cols * t.rows]; for (r, o) in o.chunks_exact_mut(t.cols).enumerate() { row(8, &d[r * t.cols / 32 * 34..], o); } o }
+            1 => d.chunks_exact(2).map(|c| f16(u16::from_le_bytes(c.try_into().unwrap()))).collect(),
             _ => panic!("{n}: type {}", t.ty),
         }
     }

@@ -7,6 +7,6 @@ n=w=s=0
 for temp in (0,1):
     n=s=a=d=0
     for p in P:
-        r=urllib.request.Request(t.U,json.dumps(dict(messages=[{"role":"user","content":p}],max_tokens=300,temperature=temp,seed=5,reasoning_effort="off")).encode(),{"Content-Type":"application/json"})
+        r=urllib.request.Request(t.U,json.dumps(dict(messages=[{"role":"user","content":p}],max_tokens=300,temperature=temp,seed=5,reasoning_effort="off",chat_template_kwargs={"enable_thinking":False})).encode(),{"Content-Type":"application/json"})
         j=json.load(urllib.request.urlopen(r)); T=j["timings"]; n+=j["usage"]["completion_tokens"]; s+=T["predicted_ms"]/1e3; a+=T.get("draft_n_accepted",0); d+=T.get("draft_n",0)
     print(f"temperature {temp}: {n} tokens, {n/s:.1f} tok/s, {a} of {d} drafts right",flush=True)

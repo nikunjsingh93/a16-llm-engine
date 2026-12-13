@@ -13,6 +13,8 @@ pub struct Marks {
     pub unthink: u32,
     pub call: u32,
     pub uncall: u32,
+    pub see: u32,
+    pub unsee: u32,
 }
 impl Marks {
     pub fn new(t: &Tok) -> Marks {
@@ -25,6 +27,8 @@ impl Marks {
             unthink: m("</think>"),
             call: m("<tool_call>"),
             uncall: m("</tool_call>"),
+            see: m("<|vision_start|>"),
+            unsee: m("<|vision_end|>"),
         }
     }
 }
@@ -48,6 +52,20 @@ impl W<'_> {
         self
     }
 }
+/// A part that is a picture: its address. (A reply's parts are text only.)
+fn picture<'a>(m: &J, part: &'a J) -> Option<&'a str> {
+    let u = part.get("image_url");
+    let is = matches!(part.get("type").str(), Some("image_url" | "image" | "input_image"));
+    if !is || m.get("role").str() == Some("assistant") {
+        return None;
+    }
+    u.str().or(u.get("url").str()).or(part.get("image").str()).or(Some(""))
+}
+/// The addresses of the messages' pictures, in the order `prompt` takes them.
+pub fn pictures(msgs: &[J]) -> Vec<String> {
+    let f = |m: &J| m.get("content").arr().iter().filter_map(|p| picture(m, p).map(String::from)).collect::<Vec<_>>();
+    msgs.iter().flat_map(f).collect()
+}
 fn body(m: &J) -> String {
     match m.get("content") {
         J::Str(x) => x.clone(),
@@ -56,8 +74,16 @@ fn body(m: &J) -> String {
     }
 }
 /// The prompt up to the assistant's header, and the places worth keeping the model's state at: after the opening
-/// system turns, and the end (the reply's opener is not in it).
-pub fn prompt(t: &Tok, k: &Marks, msgs: &[J], tools: &[J], effort: &str) -> (Vec<u32>, Vec<usize>) {
+/// system turns, and the end (the reply's opener is not in it). `pics`: each picture's first token id, and its count.
+pub fn prompt(
+    t: &Tok,
+    k: &Marks,
+    msgs: &[J],
+    pics: &[(u32, usize)],
+    tools: &[J],
+    effort: &str,
+) -> (Vec<u32>, Vec<usize>) {
+    let mut pics = pics.iter();
     let mut w = W { t, out: vec![], text: String::new() };
     w.m(k.start).s("system\nReasoning effort is set to ").s(effort).s(".");
     if !tools.is_empty() {
@@ -93,11 +119,27 @@ pub fn prompt(t: &Tok, k: &Marks, msgs: &[J], tools: &[J], effort: &str) -> (Vec
             keep.push(w.out.len());
         }
         w.m(k.start);
-        let b = body(m);
+        let mut say = |w: &mut W| match m.get("content") {
+            J::Arr(a) => {
+                for p in a {
+                    if picture(m, p).is_some() {
+                        let &(id, n) = pics.next().unwrap();
+                        w.m(k.see);
+                        w.out.extend(id..id + n as u32);
+                        w.m(k.unsee);
+                    } else {
+                        w.s(p.get("text").str().unwrap_or(""));
+                    }
+                }
+            }
+            _ => {
+                w.s(&body(m));
+            }
+        };
         match role {
             "assistant" => {
                 let r = m.get("reasoning_content").str().or(m.get("reasoning").str()).unwrap_or("");
-                w.s("assistant\n").m(k.think).s(r.trim()).m(k.unthink).s(b.trim());
+                w.s("assistant\n").m(k.think).s(r.trim()).m(k.unthink).s(body(m).trim());
                 for c in m.get("tool_calls").arr() {
                     let f = c.get("function");
                     w.m(k.call).s("\n<function=").s(f.get("name").str().unwrap_or("")).s(">\n");
@@ -115,10 +157,13 @@ pub fn prompt(t: &Tok, k: &Marks, msgs: &[J], tools: &[J], effort: &str) -> (Vec
                 }
             }
             "tool" => {
-                w.s("tool\n").s(&b).s("\n");
+                w.s("tool\n");
+                say(&mut w);
+                w.s("\n");
             }
             _ => {
-                w.s(role).s("\n").s(&b);
+                w.s(role).s("\n");
+                say(&mut w);
             }
         }
         w.m(k.end).s("\n");

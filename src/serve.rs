@@ -1,9 +1,11 @@
 //! An OpenAI-style HTTP server on this machine only, and its chat page. One reply is written at a time; others wait.
 use crate::chat::{self, Marks};
+use crate::image::{self, Pixmap};
 use crate::json::{J, obj, s};
 use crate::load::Model;
 use crate::run::{Conf, Runner, Stats};
 use crate::tok::Tok;
+use crate::vision::{self, CELL, Tower};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -19,6 +21,7 @@ struct Samp {
 }
 struct Req {
     msgs: Vec<J>,
+    pics: Vec<Pixmap>,
     tools: Vec<J>,
     effort: String,
     sp: Samp,
@@ -86,8 +89,11 @@ fn pick(l: &[f32], sp: &Samp, r: &mut Rng) -> u32 {
     c[0].1
 }
 
-pub fn serve(md: &'static Model, tk: &Tok, c: Conf, ctx: usize, port: u16) {
+/// `most`: the tokens a picture may have.
+pub fn serve(md: &'static Model, tk: &Tok, c: Conf, ctx: usize, port: u16, tower: Option<Tower>, most: usize) {
+    let most = if tower.is_some() { most } else { 0 };
     let mut r = Runner::new(md, ctx, c);
+    r.tower = tower;
     let k = Marks::new(tk);
     let (tx, rx) = channel::<Req>();
     let l = TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|e| {
@@ -98,20 +104,29 @@ pub fn serve(md: &'static Model, tk: &Tok, c: Conf, ctx: usize, port: u16) {
         for s in l.incoming().flatten() {
             let tx = tx.clone();
             std::thread::spawn(move || {
-                let _ = conn(s, tx, ctx);
+                let _ = conn(s, tx, ctx, most);
             });
         }
     });
     // the kernels' first use pages everything in
     r.prompt(&[k.start, k.end], &[], |_| true);
-    println!("ready: http://127.0.0.1:{port} (chat page; API under /v1), context {ctx}");
+    println!("ready: http://127.0.0.1:{port} (chat page; API under /v1), context {ctx}, pictures {}", if most > 0 { "on" } else { "off" });
     while let Ok(q) = rx.recv() {
         reply(&mut r, tk, &k, q);
     }
 }
 fn reply(r: &mut Runner, tk: &Tok, k: &Marks, q: Req) {
     let t = Instant::now();
-    let (mut p, keep) = chat::prompt(tk, k, &q.msgs, &q.tools, &q.effort);
+    let (np, size) = (q.pics.len(), q.pics.iter().map(|p| p.w * p.h / CELL / CELL).sum::<usize>());
+    if size + 8 > r.st.cap {
+        let _ = q.out.send(Ev::Fail(format!("the pictures have {size} tokens; the context holds {}", r.st.cap)));
+        return;
+    }
+    let pics = r.see(q.pics);
+    if np > 0 {
+        println!("{np} pictures of {size} tokens in {:.2} s", t.elapsed().as_secs_f64());
+    }
+    let (mut p, keep) = chat::prompt(tk, k, &q.msgs, &pics, &q.tools, &q.effort);
     let mut thinking = q.effort != "off";
     p.push(k.think);
     if !thinking {
@@ -226,7 +241,7 @@ fn fail(w: &mut TcpStream, m: &str) -> std::io::Result<()> {
     let e = obj([("error", obj([("message", s(m)), ("type", s("invalid_request_error"))]))]);
     send(w, "400 Bad Request", "application/json", e.text(false).as_bytes())
 }
-fn conn(mut w: TcpStream, tx: Sender<Req>, ctx: usize) -> std::io::Result<()> {
+fn conn(mut w: TcpStream, tx: Sender<Req>, ctx: usize, most: usize) -> std::io::Result<()> {
     w.set_nodelay(true)?;
     let mut r = BufReader::new(w.try_clone()?);
     let mut line = String::new();
@@ -270,20 +285,37 @@ fn conn(mut w: TcpStream, tx: Sender<Req>, ctx: usize) -> std::io::Result<()> {
             let mut b = vec![0; len];
             r.read_exact(&mut b)?;
             let Some(q) = std::str::from_utf8(&b).ok().and_then(J::parse) else { return fail(&mut w, "not JSON") };
-            chat_api(w, q, tx)
+            chat_api(w, q, tx, most)
         }
         _ => send(&mut w, "404 Not Found", "text/plain", b"no such page"),
     }
 }
-fn chat_api(mut w: TcpStream, q: J, tx: Sender<Req>) -> std::io::Result<()> {
+/// A picture's bytes from its address (the data itself: this server opens no files and fetches nothing), as the tower
+/// takes it.
+fn picture(u: &str, most: usize) -> Result<Pixmap, String> {
+    if most == 0 {
+        return Err("this server was started without its vision file (mmproj=)".into());
+    }
+    let d = u.strip_prefix("data:").and_then(|u| u.split_once(";base64,"));
+    let d = d.ok_or("a picture is sent as a data URL: data:image/png;base64,...")?.1;
+    let p = image::decode(&image::base64(d).ok_or("a picture's base64 is broken")?)?;
+    let (w, h) = vision::fit(p.w, p.h, most);
+    Ok(p.resize(w, h))
+}
+fn chat_api(mut w: TcpStream, q: J, tx: Sender<Req>, most: usize) -> std::io::Result<()> {
     let msgs = q.get("messages").arr().to_vec();
     if msgs.is_empty() {
         return fail(&mut w, "messages is missing");
     }
-    let image = |m: &J| m.get("content").arr().iter().any(|p| p.get("type").str().is_some_and(|t| t != "text"));
-    if msgs.iter().any(image) {
-        return fail(&mut w, "this engine reads text only");
+    let known = ["text", "image_url", "image", "input_image"];
+    let odd = |m: &J| m.get("content").arr().iter().any(|p| p.get("type").str().is_some_and(|t| !known.contains(&t)));
+    if msgs.iter().any(odd) {
+        return fail(&mut w, "this engine reads text and pictures only");
     }
+    let pics = match chat::pictures(&msgs).iter().map(|u| picture(u, most)).collect::<Result<Vec<_>, _>>() {
+        Ok(v) => v,
+        Err(e) => return fail(&mut w, &e),
+    };
     let f = |k: &str, d: f64| q.get(k).num().unwrap_or(d);
     let think = q.get("chat_template_kwargs").get("enable_thinking").bool();
     let effort = match (think, q.get("reasoning_effort").str()) {
@@ -302,6 +334,7 @@ fn chat_api(mut w: TcpStream, q: J, tx: Sender<Req>) -> std::io::Result<()> {
     let none = q.get("tool_choice").str() == Some("none");
     let req = Req {
         msgs,
+        pics,
         tools: if none { vec![] } else { q.get("tools").arr().to_vec() },
         effort: effort.to_string(),
         sp: Samp {

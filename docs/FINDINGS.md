@@ -36,6 +36,48 @@ Measured on 12 and 13 December 2026 on one Zenbook A16, on AC power, unless it s
 **Chats**: the recurrent state can't be rolled back, so copies (about 66 MB each) are kept at the ends of prompts. A follow-up
 goes on from the nearest one: 16,338 tokens with 28 new ones took 0.19 s.
 
+## Long context
+
+Measured with ToRc's 8k text, warm, and with a long text holding four notes to find.
+
+| context | prompt | reading | writing |
+|---|---|---|---|
+| 32,768 | 8,147 | 465–560 | 40–43 |
+| 131,072 | 8,147 | 581–618 | 54–55 |
+| 131,072 | 125,001 | 470 | 41.5 |
+
+The context's size costs memory, not speed (the first row ran first, with other work going on). The full one took 266 s to read. The first
+three notes were right; the part of the reply that was kept ends before the fourth;
+a follow-up reused 125,237 of 125,259 tokens and began after 0.2 s. Memory: 24 GB at 32k, 30 GB with the 128k context full.
+
+## Pictures
+
+- The tower is 1.9 T products for a 1024 x 768 picture. In f32 the three SME units and NEON together did about 1.4 T a second. The
+  widening f16 FMOPA does 2.3 T on the SME units alone and the weights are f16 anyway, so all products use it: 2.7 s became 1.3 s.
+- Against a numpy version in f32: cosine 0.9996 to 0.99998 on average, relative error 0.7 to 3.4%. The f32 version of this tower was
+  0.003 to 0.007% off, so the rest is f16 rounding. ToRc's 8-bit tower is 17 to 19% off. The tower amplifies small differences: two
+  JPEG decoders differing by a third of a level give 18%.
+- The numpy version earned its keep at once: the first tower had heads of 64 channels where the model has 72.
+- The JPEG decoder taken from ToRc garbled progressive files with reduced colour (27 levels off on average), a common kind on
+  the web: a scan of one component was walked in interleaved order. Fixed here, along with transparency in PNGs, which was dropped.
+  Every kind tested is now within 0.4 levels of Pillow on average.
+
+## llama.cpp
+
+Release b13171 runs the model (an older copy did not know its tokenizer). `llama-bench`, 1,024 tokens read and 48 written,
+one run each:
+
+| threads | reading, ubatch 512 / 2048 | writing |
+|---|---|---|
+| 6 | 87 / 87 | 19–21 |
+| 12 | 111 / 119 | 24–25 |
+| 18 | 131 / 133 | 23–24 |
+| GPU, OpenCL | 336 (512) | 4.4 |
+
+Its server on the ten-reply writing test: 18.8 and 24.9 without drafts (greedy, sampled), 20.5 and 25.7 with `draft-mtp`.
+The greedy runs came first after each start, so they include a cold start. The GPU run printed "Internal assertion error" while
+building its programs; its replies were not checked.
+
 ## Accuracy
 
 The reference is the same model with the GGUF's weights in f32 and no 8-bit rounding (`tools/exact` with `hp=2`; keys and
@@ -89,4 +131,4 @@ This project was prompted by two things.
 - Helper threads that expand experts for the SME threads while reading.
 - bf16 keys and values (BFMMLA) for attention.
 - A cheaper first pass over the output layer when writing.
-- The laptop's NPU or GPU. This engine uses neither.
+- The laptop's NPU or GPU. This engine uses neither. llama.cpp's reading speed on the GPU suggests it could help with prompts.

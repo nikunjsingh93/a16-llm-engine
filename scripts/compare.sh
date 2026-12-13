@@ -1,19 +1,27 @@
 #!/bin/bash
-# This engine and ToRc in turn, one loaded at a time, with ToRc's benchmark client and ten chat prompts.
-# Needs: TORC (a ToRc checkout, built) and TORC_MODEL (the same weights converted to .torc).
+# This engine, ToRc and llama.cpp in turn, one loaded at a time, all asked over HTTP by the same clients: ToRc's benchmark
+# texts, ten chat prompts, and the pictures of pictures.py. An engine whose paths are not set is left out.
+#   TORC, TORC_MODEL   a built ToRc checkout, and the same weights converted to .torc (it also has the benchmark client)
+#   LLAMA              the folder with llama-server.exe; LLAMA_ARGS its settings (the default is what was fastest here)
+#   MMPROJ             the vision file; ROUNDS, SIZES
 . "$(dirname "$0")/common.sh"
-: "${TORC:?set TORC to a built ToRc checkout}" "${TORC_MODEL:?set TORC_MODEL to the .torc file}"
+: "${TORC:?set TORC to a ToRc checkout: its benchmark client is used for all}"
+MMPROJ=${MMPROJ:-$(ls "$(dirname "$A16_MODEL")"/mmproj* | head -1)}
+SIZES=${SIZES:-alice,1k,4k,8k,16k}
 one() { # name port command...
   n=$1; port=$2; shift 2
   "$@" > "$WORK/$n.log" 2>&1 & p=$!
-  until curl -s -m 2 http://127.0.0.1:$port/v1/models >/dev/null; do sleep 1; done
+  until curl -s -m 2 http://127.0.0.1:$port/v1/models | grep -q '"id"'; do kill -0 $p 2>/dev/null || { echo "$n did not start"; return; }; sleep 1; done
   sleep 25; echo "== $n $(date +%T)"
-  node "$TORC/tools/bench/torc-bench.js" $port --sizes alice,1k,4k,8k,16k --runs 2 --hwscan none --out "$WORK/ab.csv" 2>&1 | grep read
+  node "$TORC/tools/bench/torc-bench.js" $port --sizes $SIZES --runs 2 --hwscan none --out "$WORK/ab.csv" 2>&1 | grep read
   PORT=$port python "$ROOT/scripts/writing.py" new; PORT=$port python "$ROOT/scripts/writing.py"
+  PORT=$port python "$ROOT/scripts/pictures.py" | cut -c1-110
   kill $p; wait $p 2>/dev/null; sleep 20
 }
-export TORC_NPU=1 TORC_GPU_ATTN=1 TORC_DECODE_THREADS=12 TORC_WARM=wait
-for r in 1 2; do
-  one a16 8190 "$A16" serve "$A16_MODEL" port=8190
-  one torc 8187 "$TORC/target/release/torc-server.exe" "$TORC_MODEL" 8187 auto 20000 ref
+for r in $(seq ${ROUNDS:-2}); do
+  one a16 8190 "$A16" serve "$A16_MODEL" port=8190 mmproj="$MMPROJ"
+  [ -n "$TORC_MODEL" ] && TORC_NPU=1 TORC_GPU_ATTN=1 TORC_DECODE_THREADS=12 TORC_WARM=wait TORC_MMPROJ="$MMPROJ" \
+    one torc 8187 "$TORC/target/release/torc-server.exe" "$TORC_MODEL" 8187 auto 20000 ref
+  [ -n "$LLAMA" ] && one llama.cpp 8188 "$LLAMA/llama-server.exe" -m "$A16_MODEL" --mmproj "$MMPROJ" --image-max-tokens 1024 \
+    --port 8188 -c 20000 -np 1 ${LLAMA_ARGS:--t 12 -tb 18 -ub 2048 -b 2048 --spec-type draft-mtp}
 done

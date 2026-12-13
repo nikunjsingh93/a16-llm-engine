@@ -7,31 +7,43 @@ Agent: Claude Code (Opus 5.5)
 
 ## Current State
 
-The engine, server and chat page work. The repository was set up from the first development session (12–13 December 2026).
-Nothing is half-finished.
+The engine, server and chat page work, now with pictures and a tested 128k context. The comparison with llama.cpp is unfinished:
+the owner asked to stop it for now.
 
 ## Recently Completed
 
-- The whole engine: loader, kernels, forward pass, drafting, tokenizer, chat format, tool calls, server, chat page.
-- Fixed skipped positions in chats past 2,048 tokens (see PROJECT.md).
-- Faster writing: n-gram rows requested on a helper thread; only the needed threads are woken.
-- For the repository: `a16 kl`, scripts without machine paths, `tools/exact` included, docs.
+- Pictures: `src/vision.rs` (the tower), `src/image.rs` (decoding), pictures as token ids in `State`, the API and the chat page.
+- A 128k context tried with 8k and 125k prompts.
+- llama.cpp b13171 tuned on this laptop, and `scripts/compare.sh` extended to three engines.
 
 ## Files Changed
 
-Everything is new. The latest engine changes are in `src/model.rs` (`attn`), `src/run.rs`, `src/pool.rs` and `src/main.rs`
-(`kl`, `pool`).
+New: `src/vision.rs`, `src/image.rs`, `scripts/pictures.py`, `scripts/vision-check.py`, `tests/pictures`. Changed: `src/model.rs`
+(`look`, `place`, `embed`, the n-gram ids), `src/run.rs` (`see`), `src/chat.rs`, `src/serve.rs`, `src/page.html`, `src/main.rs`
+(`see`, `mmproj=`), `src/gguf.rs` (f16, 4-dimensional tensors), `scripts/compare.sh`, `scripts/writing.py`.
 
 ## Work in Progress
 
-None.
+The three-way comparison. `scripts/compare.sh` was started and stopped in its first minutes; no results came of it. The README
+shows ToRc's numbers from the night before and llama.cpp's tuning runs, and says so.
 
 ## Known Issues
 
-No known bugs. Not tested: chats past about 16,000 tokens, battery power, other Qwen4-35B-A3B files, many clients at once.
-Accuracy is slightly below ToRc's (KL 0.096 against 0.079 on short text, 0.086 against 0.064 past position 3,000).
+No known bugs. Not tested: battery power, other Qwen4-35B-A3B files, many clients at once. Accuracy on text is slightly below
+ToRc's (KL 0.096 against 0.079 on short text, 0.086 against 0.064 past position 3,000).
 
-## Verification
+## Verification, pictures and long context (2026-12-13)
+
+- `bash scripts/accuracy.sh`: the same numbers as before pictures: KL 0.096 and 0.086, the same bits for 1, 3 and 4 a pass, one
+  hash for all draft settings.
+- `cargo test --release`: 4 tests pass.
+- The tower against `vision-check.py` on three pictures: see FINDINGS.
+- `scripts/pictures.py`: all right. Broken files, web addresses and extreme shapes: refused or answered sensibly. The chat page in a
+  browser: a dropped picture and a question about it. These ran before the last changes to `image.rs` (transparency, more PNG kinds,
+  JPEG colour, progressive scans), which only the decoder's own tests have covered since.
+- 128k: 125,001 tokens read, three of four hidden notes confirmed (the kept reply ends before the fourth), then a right follow-up.
+
+## Verification, first version
 
 Run on 2026-12-13 from a fresh clone of this repository:
 - `cargo build --release` for the engine and `tools/exact`: both build, with warnings only.
@@ -43,7 +55,6 @@ Run on 2026-12-13 from a fresh clone of this repository:
   facts found in 16,167 tokens, an answer 4.2 s after another client left in the middle of reading. Read afresh, one greedy
   reply differed from the kept-state one by a formatting mark (in an earlier run it did not).
 - `scripts/speed.sh`: its first text ran (about 605–643 tokens a second reading, 65 writing); stopped there.
-- Not run in its final form: `scripts/compare.sh` (adapted from the script that gave the results).
 
 Earlier in the same session, with the same engine code:
 - Tokenizer against ToRc's on code, a novel, a changelog and odd Unicode: the same ids.
@@ -53,13 +64,16 @@ Earlier in the same session, with the same engine code:
 
 ## Next Steps
 
-1. Test long chats: 16,000 to 32,000 tokens (`scripts/longchat.py` with a longer text), then `ctx=65536`.
-2. Try the speed ideas at the end of `docs/FINDINGS.md`, one at a time, with `accuracy.sh` after each.
-3. Later, as the owner wishes: a version for the Galaxy S26 Ultra. Memory is the main obstacle (24 GB here), and the kernels
+1. Run `scripts/pictures.py` once more with the current build.
+2. Run `scripts/compare.sh` to its end (over an hour, on AC power, nothing else running), save it in `results/`, and replace the
+   README's tables with one for all three. ToRc needs the model converted first (`torc convert-gguf`, about a minute, 36 GB).
+3. Check llama.cpp's replies on the GPU before quoting its speed there as usable.
+4. Try the speed ideas at the end of `docs/FINDINGS.md`, one at a time, with `accuracy.sh` after each.
+5. Later, as the owner wishes: a version for the Galaxy S26 Ultra. Memory is the main obstacle (24 GB here), and the kernels
    would have to be written for its NPU. Treat it as a separate engine that shares the design and the tests.
 
 ## Additional Context
 
 - The model files are not in the repository; `A16_MODEL` points to them.
 - `scripts/accuracy.sh` makes its references on the first run (about 10 minutes) in `target/check`, about 3.6 GB with the dumps.
-- `scripts/compare.sh` needs the model converted to ToRc's format (36 GB). The copy used before was deleted.
+- `scripts/compare.sh` needs the model converted to ToRc's format (36 GB).

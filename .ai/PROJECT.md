@@ -26,11 +26,13 @@ It has a local server with a chat page and an OpenAI-style API.
 | `src/model.rs` | the forward pass, `State`, buffers, experts, n-grams, the draft block, `commit` |
 | `src/delta.rs`, `attn.rs` | DeltaNet in blocks of 16 tokens; attention kernels |
 | `src/kern.rs` | weight layouts, matrix kernels (SME, SMMLA, SDOT), rounding to int8 |
+| `src/vision.rs`, `image.rs` | the vision tower; JPEG and PNG decoding, resizing, base64 |
 | `src/load.rs`, `gguf.rs` | weights into this engine's layout; the GGUF reader |
 | `src/pool.rs`, `sys.rs` | pinned threads and barriers; Windows calls |
 | `tools/exact` | an early copy of the engine that can compute without 8-bit rounding: the reference for accuracy |
 | `tools/probe` | a benchmark of the machine (one file, `rustc -O -Ctarget-cpu=native`) |
 | `tests/tokens`, `tests/text` | token files (int32) and a long text |
+| `tests/pictures` | small pictures of each kind, and their pixels as Pillow reads them (`cargo test`) |
 | `results`, `docs/FINDINGS.md` | raw measurements; what was learned |
 
 ## Architecture
@@ -58,11 +60,23 @@ of tokens a pass takes must not change a bit.
 `Runner::prompt` goes on from the longest kept state, `Runner::write` runs passes (drafts, one check, `commit`), and the
 text goes back through a channel. A closed connection stops the work.
 
+**Pictures**: `serve` takes them as data URLs only (it opens no files and fetches nothing), decodes them, and sizes them to whole
+cells of 32 x 32 pixels (`vision::fit`, 64 to `most` tokens). `Runner::see` runs the tower, 27 blocks over 16 x 16 patches, or finds
+the picture among those kept. Each of its rows becomes a token id from `PIC` (2^31) up, unique to the picture, so a kept state is
+never reused for another picture. `State::look` finds the spans: in them the rotary position has a time, a height and a width
+(11, 11 and 10 of the 32 pairs), and after them positions go on from the picture's longer side. The n-gram lookup sees
+`<|image_pad|>` for each row.
+
+**The tower's arithmetic**: f16 products on the SME units (FMOPA, widening, 2 pairs a step) into f32. All 18 threads use the three
+units. The weights stay mapped in the projector file. Nothing is loaded until a picture comes.
+
 **State**: DeltaNet's recurrent state can't be rolled back, so it is double-buffered for drafting and copied at prompt ends
 (8 copies of about 66 MB). Keys and values are kept by position in f16.
 
 **Memory**: about 24 GB. The 14 GB n-gram table stays on the SSD, mapped, with rows requested ahead; a low-priority thread also
 reads it once into the system's file cache (`A16_WARM=0` turns that off).
+
+With a 131,072 context the keys and values take up to about 4 GB more.
 
 **Environment**: `A16_MODEL` (scripts and `start.cmd`), `A16_WARM`, `TWO` (which second int8 planes are on; default 7, all).
 
@@ -71,8 +85,9 @@ reads it once into the system's file cache (`A16_WARM=0` turns that off).
 - Install: Rust and the Visual Studio C++ build tools for ARM64
 - Build: `cargo build --release`; the reference: `cd tools/exact && cargo build --release`
 - Start: `.\start.cmd`, then http://127.0.0.1:8190
-- Test: `target/release/a16.exe pool`, `bash scripts/accuracy.sh`; with the server running `python scripts/api.py` and
-  `python scripts/longchat.py`
+- Test: `cargo test --release`, `target/release/a16.exe pool`, `bash scripts/accuracy.sh`; with the server running
+  `python scripts/api.py`, `python scripts/longchat.py` and `python scripts/pictures.py`
+- The tower: `a16.exe see <mmproj> image=<file> out=<f32>`, then `python scripts/vision-check.py`
 - Speed: `bash scripts/speed.sh`, `bash scripts/compare.sh`
 
 Expected from `accuracy.sh`: KL about 0.096 (short) and 0.086 (long), the same bits for 1, 3 and 4 a pass, one hash for all
@@ -86,6 +101,8 @@ draft settings.
 - **A second int8 plane only where it counts** (mixers' low rank, recurrent and attention outputs, experts' middle), and a
   scale for every 512 columns. More planes cost time; fewer cost accuracy.
 - **Drafts with the model's own block**, their number chosen from probabilities and measured times.
+- **The vision tower is f16, not int8.** It amplifies rounding: ToRc's 8-bit tower is 17% off the f32 result, this one 1 to 3%.
+  The widening FMOPA does 2.3 T products a second, twice what f32 does, and NEON adds nothing to it.
 - **The server is for this machine only**: it listens on 127.0.0.1 and checks Host and Origin, so web pages can't use it.
 
 ## Known Issues and Pitfalls
@@ -96,6 +113,10 @@ Fixed, not to be repeated:
 - *Waiting for the SSD in the writing loop*: n-gram rows are now requested on a helper thread.
 - *The draft block after a follow-up*: `write` must save the last token's streams (`tail`), or the next draft starts from old
   ones.
+
+- *Progressive JPEGs with reduced colour came out garbled*: the decoder taken from ToRc walked single-component scans in
+  interleaved order. `tests/pictures/prog.jpg` guards it.
+- *The tower's heads are 72 wide*, not 64 (1152 / 16). The numpy version (`scripts/vision-check.py`) showed it.
 
 Approaches that failed:
 - One int8 scale a vector, or only finer scales without second planes: too inaccurate (KL 0.15).

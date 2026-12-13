@@ -2,6 +2,7 @@
 use crate::load::{D, Model, VOCAB};
 use crate::model::*;
 use crate::pool::Pool;
+use crate::vision::{CELL, Tower};
 use std::time::Instant;
 
 /// Thread counts and sizes.
@@ -22,6 +23,8 @@ pub struct Stats {
     /// seconds: the chain of drafts, the pass, picking, commit, the next draft
     pub t: [f64; 5],
 }
+/// how many pictures are kept, those of the running chat aside
+const PICS: usize = 32;
 /// how many states are kept
 const KEPT: usize = 8;
 pub struct Runner {
@@ -43,6 +46,9 @@ pub struct Runner {
     fetch: std::sync::mpsc::Sender<([u32; 3], usize)>,
     /// states to go on from: position, state, and the last token's streams
     kept: Vec<(usize, Saved, Vec<f32>)>,
+    pub tower: Option<Tower>,
+    /// how many pictures were read
+    seen_pics: u32,
 }
 impl Runner {
     pub fn new(md: &'static Model, cap: usize, c: Conf) -> Runner {
@@ -66,7 +72,29 @@ impl Runner {
             stats: Stats::default(),
             kept: vec![],
             fetch,
+            tower: None,
+            seen_pics: 0,
         }
+    }
+    /// The token ids of these pictures' rows, the first of each and how many; reads those it does not know.
+    pub fn see(&mut self, v: Vec<crate::image::Pixmap>) -> Vec<(u32, usize)> {
+        let mut ids = vec![];
+        for p in v {
+            // (the last used is the last in the list)
+            let pic = match self.st.pics.iter().position(|x| x.of == p) {
+                Some(i) => self.st.pics.remove(i),
+                None => {
+                    self.seen_pics += 1;
+                    let rows = self.tower.as_ref().unwrap().see(&self.pool, self.c.pt, &p);
+                    Pic { id: self.seen_pics % ((u32::MAX - PIC) / CELLS), nx: p.w / CELL, ny: p.h / CELL, rows, of: p }
+                }
+            };
+            ids.push((PIC + pic.id * CELLS, pic.nx * pic.ny));
+            self.st.pics.push(pic);
+        }
+        let n = self.st.pics.len();
+        self.st.pics.drain(..n.saturating_sub(PICS.max(ids.len())));
+        ids
     }
     /// Has the n-gram rows of the last token in st.toks fetched.
     fn ahead(&self) {
@@ -118,6 +146,7 @@ impl Runner {
         let (n, from) = (toks.len(), self.st.pos);
         self.st.toks.truncate(from);
         self.st.toks.extend_from_slice(&toks[from..]);
+        self.st.look();
         self.st.spec = false;
         self.seen.note(toks);
         self.next = None;
