@@ -83,7 +83,7 @@ converted or set. Then start it and open <http://127.0.0.1:8190> after about 20 
 
 Files you keep elsewhere are found too if they are in `Documents\Models\Qwen4-35B-Atomic`, or if `A16_MODEL` names the first part.
 
-Ctrl+C stops it. **To change the context length, port and so on, edit [settings.txt](settings.txt)** and start it again. Numbers
+Ctrl+C or closing the window stops it; nothing is left running. **To change the context length, port and so on, edit [settings.txt](settings.txt)** and start it again. Numbers
 may be written as `128k`; a wrong line is named and nothing starts. Options can also go after the command, and win over the file:
 `.\start.cmd ctx=65536 drafts=0`.
 
@@ -94,6 +94,7 @@ may be written as `128k`; a wrong line is named and nothing starts. Options can 
 | `drafts=` | 3 | the most tokens guessed ahead when writing; 0 turns drafting off |
 | `mmproj=` | the `mmproj*` file beside the model | the vision file; `off` for none |
 | `most=` | 1024 | the most tokens a picture may take (64 to 4096); larger pictures are scaled down |
+| `follow=` | 1 in start.cmd, else 0 | 1: the server ends when the program that started it ends |
 | `block=` | 2048 | tokens read at a time |
 | `pt=`, `dt=` | 18, 12 | threads for reading and for writing |
 

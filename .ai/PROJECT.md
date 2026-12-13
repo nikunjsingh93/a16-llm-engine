@@ -124,6 +124,8 @@ Fixed, not to be repeated:
   `chat::Live` turns the model's call format into JSON pieces as it comes; text values stream, others wait for their end.
 - *JoltDesk's note* (`<bolt_permission_state>`) is in the last message only, so the next request differs there. `chat::prompt` keeps a
   state 4 tokens before it. A new thinking level changes the prompt's first line, so the chat is read again.
+- *Servers left running unseen*: closing a window ends its programs, but killing its cmd (or an app that started it hidden and went
+  away) does not. `follow=1` (`sys::follow_parent`) waits for the parent process and exits with it.
 - *Progressive JPEGs with reduced colour came out garbled*: the decoder taken from ToRc walked single-component scans in
   interleaved order. `tests/pictures/prog.jpg` guards it.
 - *The tower's heads are 72 wide*, not 64 (1152 / 16). The numpy version (`scripts/vision-check.py`) showed it.

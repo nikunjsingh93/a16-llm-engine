@@ -14,6 +14,32 @@ unsafe extern "system" {
     fn MapViewOfFile(m: H, a: u32, hi: u32, lo: u32, n: usize) -> *mut c_void;
     fn UnmapViewOfFile(p: *const c_void) -> i32;
     fn PrefetchVirtualMemory(h: H, n: usize, r: *const Range, f: u32) -> i32;
+    fn OpenProcess(access: u32, inherit: i32, id: u32) -> H;
+    fn WaitForSingleObject(h: H, ms: u32) -> u32;
+}
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryInformationProcess(h: H, class: u32, p: *mut c_void, n: u32, got: *mut u32) -> i32;
+}
+
+/// Ends this process when the one that started it ends, however that happens. Closing a window ends the programs in it
+/// anyway; this is for a window whose cmd is killed, which would leave the server running unseen.
+pub fn follow_parent() {
+    unsafe {
+        // PROCESS_BASIC_INFORMATION: the last of its six words is the parent's id
+        let mut info = [0usize; 6];
+        let ok = NtQueryInformationProcess(GetCurrentProcess(), 0, info.as_mut_ptr() as *mut c_void, 48, std::ptr::null_mut());
+        let h = if ok >= 0 { OpenProcess(0x10_0000, 0, info[5] as u32) } else { 0 };
+        if h == 0 {
+            eprintln!("warning: can't watch the window that started this");
+            return;
+        }
+        std::thread::spawn(move || {
+            if WaitForSingleObject(h, u32::MAX) == 0 {
+                std::process::exit(0);
+            }
+        });
+    }
 }
 
 /// Zeroed, 64 KiB aligned memory that lives as long as the process.

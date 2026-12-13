@@ -93,7 +93,7 @@ fn top(l: &[f32]) -> u32 {
 /// a16 pool: a test of the threads; a16 kern: the kernels' speed
 /// a16 tok <model.gguf> text=<file> out=<int32 file>: tokens of a text
 /// a16 see <mmproj.gguf> image=<file> [out=<f32 file>] [most=1024] [rounds=3]: the vision tower alone
-/// a16 serve <model.gguf> [settings=<file>] [port=8190] [ctx=32768] [mmproj=<file>|off] [most=1024]: the server and chat page
+/// a16 serve <model.gguf> [settings=<file>] [port=8190] [ctx=32768] [mmproj=<file>|off] [most=1024] [follow=1]: the server and chat page
 /// a16 run <model.gguf> tokens=<int32 file> [n=] [block=] [gen=] [rounds=] [dt=] [pt=] [dump= from= step=]
 /// The vision file: the one named, or the one beside the model.
 fn eye(model: &std::path::Path) -> Option<vision::Tower> {
@@ -153,6 +153,9 @@ fn main() {
     }
     let path = std::env::args().nth(2).expect("a16 run <first.gguf> tokens=<file>");
     if std::env::args().nth(1).as_deref() == Some("serve") {
+        if num("follow", 0) == 1 {
+            sys::follow_parent();
+        }
         if let Some(f) = arg("settings") {
             let r = std::fs::read_to_string(&f).map_err(|e| e.to_string()).and_then(|x| settings(&x));
             let _ = SETTINGS.set(r.unwrap_or_else(|e| {

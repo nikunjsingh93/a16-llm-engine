@@ -15,5 +15,5 @@ if not exist "%A16_MODEL%" (
   pause
   exit /b 1
 )
-"%EXE%" serve "%A16_MODEL%" "settings=%~dp0settings.txt" %*
+"%EXE%" serve "%A16_MODEL%" "settings=%~dp0settings.txt" follow=1 %*
 pause
