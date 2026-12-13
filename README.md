@@ -108,3 +108,7 @@ In Git Bash. The scripts find the model by `A16_MODEL`.
 The model is Qwen's. ToRc was the reference for correctness and speed, and reading its source gave the tokenizer's and the
 chat format's details. One data table comes from llama.cpp: see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). The engine
 was written by Claude (Anthropic) in Claude Code, at the request of the repository's owner.
+
+## License
+
+[MIT](LICENSE). The third-party parts keep their own licenses, in the notices above.

@@ -57,7 +57,6 @@ Earlier in the same session, with the same engine code:
 2. Try the speed ideas at the end of `docs/FINDINGS.md`, one at a time, with `accuracy.sh` after each.
 3. Later, as the owner wishes: a version for the Galaxy S26 Ultra. Memory is the main obstacle (24 GB here), and the kernels
    would have to be written for its NPU. Treat it as a separate engine that shares the design and the tests.
-4. The repository has no licence yet; that is the owner's choice.
 
 ## Additional Context
 
