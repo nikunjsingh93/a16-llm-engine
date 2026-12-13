@@ -110,6 +110,7 @@ pub struct Model {
     pub ng: Ngram,
     pub freq: [f32; 32],
     pub mtp: Mtp,
+    pub npu: Option<crate::npu::Npu>,
 }
 
 fn each_par(n: usize, f: impl Fn(usize) + Sync) {
@@ -301,6 +302,18 @@ impl Model {
         unsafe { std::ptr::copy_nonoverlapping(ed.as_ptr(), embd.0, ed.len()) };
         let head = mixer(&g, "output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight");
         let out = dense(&g, &["output.weight".into()]);
+        let npu = (crate::num("npu", 0) > 0).then(|| {
+            let names = |l: usize| {
+                let n = |s: &str| format!("blk.{l}.{s}.weight");
+                if l % 4 != 3 {
+                    vec![n("attn_qkv_gate"), n("ssm_beta_alpha")]
+                } else {
+                    ["attn_q", "attn_k", "attn_v", "indexer.k_proj", "indexer.q_proj"].map(n).to_vec()
+                }
+            };
+            crate::npu::Npu::open(&g, &(0..L).map(names).collect::<Vec<_>>())
+        });
+        let npu = npu.and_then(|n| n.map_err(|e| eprintln!("no NPU, the CPU reads alone: {e}")).ok());
         // only the n-gram table stays on the SSD, mapped
         for i in 0..g.maps.len() {
             if i != ng.part {
@@ -312,6 +325,6 @@ impl Model {
             std::thread::spawn(move || sys::warm(&p, at, n));
         }
         let freq = std::array::from_fn(|i| 1e7f32.powf(-2.0 * i as f32 / 64.0));
-        Model { layers, head, out, embd, ng, freq, g, mtp }
+        Model { layers, head, out, embd, ng, freq, g, mtp, npu }
     }
 }

@@ -549,24 +549,31 @@ unsafe fn shift_hist(h0: P<f32>, h1: P<f32>, n: usize, x: impl Fn(usize) -> *con
     }
 }
 /// DeltaNet over a chunk of tokens. The products lie as [64 rows][token][64], so a head's values are side by side.
-fn rec_batch(th: &Th, r: &Rec, b: &Buf, st: &State, ri: usize, n: usize, lp: &mut Lap) {
+fn rec_batch(th: &Th, r: &Rec, b: &Buf, st: &State, ri: usize, n: usize, y: Option<P<f32>>, lp: &mut Lap) {
     use crate::delta::*;
     let w = &r.qkvz;
     let nv = n.div_ceil(IV);
-    th.each(w.padded() / 64 * nv, |i| unsafe {
-        let (c, v) = (i / nv, i % nv * IV);
-        let x = b.qx.pk(v, (n - v).min(IV));
-        mul(th.sme, pan(w), c * 64, c * 64 + 64, x, b.big.at((c * n + v) * 64), 64);
-    });
+    if y.is_none() {
+        th.each(w.padded() / 64 * nv, |i| unsafe {
+            let (c, v) = (i / nv, i % nv * IV);
+            let x = b.qx.pk(v, (n - v).min(IV));
+            mul(th.sme, pan(w), c * 64, c * 64 + 64, x, b.big.at((c * n + v) * 64), 64);
+        });
+    }
     lp.lap(3);
     let (cur, to) = (st.cur, if st.spec { 1 - st.cur } else { st.cur });
     let (s0, s1) = (st.ssm[cur].at(ri * SSM), st.ssm[to].at(ri * SSM));
     let (h0, h1) = (P(st.hist[cur].at(ri * 3 * D4)), P(st.hist[to].at(ri * 3 * D4)));
     // channels c 64.. of every token, and the convolution's rows before the chunk
-    let seg = |c: usize| b.big.at(c * n * 64) as *const f32;
+    // (the NPU leaves a token's products side by side instead)
+    let (base, to_c, to_t) = match y {
+        Some(y) => (y, 64, w.rows),
+        None => (b.big, n * 64, 64),
+    };
+    let seg = |c: usize| base.at(c * to_c) as *const f32;
     let conv = |c: usize, t: usize, y: *mut f32| unsafe {
         let h = std::array::from_fn(|i| h0.at(i * D4 + c * 64) as *const f32);
-        conv64(t, seg(c), h, std::array::from_fn(|k| r.conv.as_ptr().add(k * D4 + c * 64)), y)
+        conv64(t, seg(c), to_t, h, std::array::from_fn(|k| r.conv.as_ptr().add(k * D4 + c * 64)), y)
     };
     let nb = n.div_ceil(B);
     th.each(16 * nb, |i| unsafe {
@@ -591,7 +598,7 @@ fn rec_batch(th: &Th, r: &Rec, b: &Buf, st: &State, ri: usize, n: usize, lp: &mu
             for t in 0..m {
                 conv(64 + i, t0 + t, v.as_mut_ptr().add(t * 64));
             }
-            let (be, al) = gates(seg(192).add(t0 * 64), h, r.dt[h], r.a[h], m);
+            let (be, al) = gates(seg(192).add(t0 * to_t), to_t, h, r.dt[h], r.a[h], m);
             let kb = b.kb.at((h % 16 * nb + bi) * KB);
             block(s, d, kb, v.as_ptr(), &be, &al, m, b.att.at((i * n + t0) * 64));
             s = d;
@@ -602,7 +609,7 @@ fn rec_batch(th: &Th, r: &Rec, b: &Buf, st: &State, ri: usize, n: usize, lp: &mu
             for c in 0..128 {
                 let mut x = [0f32; 3 * 64];
                 for i in 0..3 {
-                    let s = if n + i < 3 { h0.at((n + i) * D4 + c * 64) } else { seg(c).add((n + i - 3) * 64) as *mut f32 };
+                    let s = if n + i < 3 { h0.at((n + i) * D4 + c * 64) } else { seg(c).add((n + i - 3) * to_t) as *mut f32 };
                     std::ptr::copy_nonoverlapping(s, x.as_mut_ptr().add(i * 64), 64);
                 }
                 for i in 0..3 {
@@ -619,8 +626,8 @@ fn rec_batch(th: &Th, r: &Rec, b: &Buf, st: &State, ri: usize, n: usize, lp: &mu
                 std::ptr::copy_nonoverlapping(b.att.at((h * 2 * n + t) * 64), y, 64);
                 std::ptr::copy_nonoverlapping(b.att.at(((h * 2 + 1) * n + t) * 64), y.add(64), 64);
                 rms(y, y, r.norm.as_ptr(), 128);
-                sig_mul(y, seg(128 + h * 2).add(t * 64), 64);
-                sig_mul(y.add(64), seg(129 + h * 2).add(t * 64), 64);
+                sig_mul(y, seg(128 + h * 2).add(t * to_t), 64);
+                sig_mul(y.add(64), seg(129 + h * 2).add(t * to_t), 64);
             }
             b.qa.put(t, o);
         }
@@ -630,9 +637,9 @@ fn rec_batch(th: &Th, r: &Rec, b: &Buf, st: &State, ri: usize, n: usize, lp: &mu
     matmul(th, &r.out, &b.qa, n, b.out, D);
     lp.lap(5);
 }
-fn rec(th: &Th, r: &Rec, b: &Buf, st: &State, ri: usize, n: usize, lp: &mut Lap) {
+fn rec(th: &Th, r: &Rec, b: &Buf, st: &State, ri: usize, n: usize, y: Option<P<f32>>, lp: &mut Lap) {
     if n > SMALL {
-        return rec_batch(th, r, b, st, ri, n, lp);
+        return rec_batch(th, r, b, st, ri, n, y, lp);
     }
     matmul(th, &r.qkvz, &b.qx, n, b.big, BIG_R);
     lp.lap(3);
@@ -676,6 +683,11 @@ fn rec(th: &Th, r: &Rec, b: &Buf, st: &State, ri: usize, n: usize, lp: &mut Lap)
     lp.lap(5);
 }
 
+pub fn to_f16_1(d: &mut u16, x: f32) {
+    let (v, mut o) = ([x; 4], [0u16; 4]);
+    unsafe { to_f16(o.as_mut_ptr(), v.as_ptr(), 4) };
+    *d = o[0];
+}
 unsafe fn to_f16(d: *mut u16, s: *const f32, n: usize) {
     unsafe {
         for i in (0..n).step_by(4) {
@@ -707,9 +719,13 @@ fn attn(
     pos0: usize,
     n: usize,
     fill: bool,
+    y: Option<P<f32>>,
     lp: &mut Lap,
 ) {
-    matmul(th, &a.qkv, &b.qx, n, b.big, BIG_A);
+    let big = y.unwrap_or(b.big);
+    if y.is_none() {
+        matmul(th, &a.qkv, &b.qx, n, big, BIG_A);
+    }
     lp.lap(12);
     let cap = st.cap;
     let (kc, vc) = (P(st.k.at(ai * 2 * cap * HD)), P(st.v.at(ai * 2 * cap * HD)));
@@ -723,7 +739,7 @@ fn attn(
     let (ng, gs) = groups(n);
     th.each(ng, |g| unsafe {
         for t in g * gs..(g * gs + gs).min(n) {
-            let (x, p) = (b.big.at(t * BIG_A), pos0 + t);
+            let (x, p) = (big.at(t * BIG_A), pos0 + t);
             let r = cs(p);
             for h in 0..16 {
                 let q = x.add(h * 512);
@@ -767,7 +783,7 @@ fn attn(
             }
             return;
         }
-        let q = b.big.at(t * BIG_A + 9344);
+        let q = big.at(t * BIG_A + 9344);
         let r = cs(pos0 + t);
         for h in 0..4 {
             rms(q.add(h * 128), q.add(h * 128), a.iqn.as_ptr(), 128);
@@ -805,7 +821,7 @@ fn attn(
         }
         np * POOL + p % POOL
     };
-    let head = |t: usize, kh: usize| b.big.at(t * BIG_A + kh * 8 * 512) as *const f32;
+    let head = |t: usize, kh: usize| big.at(t * BIG_A + kh * 8 * 512) as *const f32;
     if n > SMALL {
         th.each(n * 2, |i| {
             scratch((PM + HD) * 8 * 4, |s| unsafe {
@@ -868,7 +884,7 @@ fn attn(
     th.each(ng, |g| unsafe {
         for t in g * gs..(g * gs + gs).min(n) {
             for h in 0..16 {
-                sig_mul(b.att.at(t * 2 * D + h * HD), b.big.at(t * BIG_A + h * 512 + 256), HD);
+                sig_mul(b.att.at(t * 2 * D + h * HD), big.at(t * BIG_A + h * 512 + 256), HD);
             }
             b.qa.put(t, b.att.at(t * 2 * D));
         }
@@ -955,7 +971,18 @@ fn route(th: &Th, m: &Moe, b: &Buf, n: usize) {
         }
     });
 }
-fn moe(th: &Th, m: &Moe, b: &Buf, n: usize, lp: &mut Lap) {
+fn moe(th: &Th, md: &Model, l: usize, m: &Moe, b: &Buf, n: usize, lp: &mut Lap) {
+    // the shared expert on the NPU, while the CPU does the others
+    let npu = md.npu.as_ref().filter(|u| l < L && u.on.load(Relaxed));
+    let ys = npu.and_then(|u| u.shared(l, n)).map(|(i, x, y)| {
+        let x = P(x);
+        th.each(n.div_ceil(16), |g| unsafe {
+            let k = (n - g * 16).min(16);
+            std::ptr::copy_nonoverlapping(b.mix.at(g * 16 * D), x.at(g * 16 * D), k * D);
+        });
+        th.one(|| npu.unwrap().start_shared(l, i));
+        P(y)
+    });
     route(th, m, b, n);
     lp.lap(7);
     let jobs: &[Job] = unsafe { &*b.jobs.0 };
@@ -1006,7 +1033,14 @@ fn moe(th: &Th, m: &Moe, b: &Buf, n: usize, lp: &mut Lap) {
             }
         });
     } else {
-        th.each(nj, |i| unsafe { expert_batch(th.sme, m, b, &jobs[i], tok) });
+        th.each(nj, |i| unsafe {
+            if ys.is_none() || jobs[i].e < NE {
+                expert_batch(th.sme, m, b, &jobs[i], tok)
+            }
+        });
+        if ys.is_some() {
+            th.one(|| npu.unwrap().wait());
+        }
     }
     lp.lap(8);
     th.each(n, |t| unsafe {
@@ -1015,7 +1049,8 @@ fn moe(th: &Th, m: &Moe, b: &Buf, n: usize, lp: &mut Lap) {
         for i in t * NU..(t + 1) * NU {
             axpy(o, (*b.route.at(i)).1, b.pair.at(i * D), D);
         }
-        axpy(o, *b.sg.at(t), b.pair.at((n * NU + t) * D), D);
+        let s = ys.map_or(b.pair.at((n * NU + t) * D), |y| y.at(t * D));
+        axpy(o, *b.sg.at(t), s, D);
     });
     lp.lap(9);
 }
@@ -1183,17 +1218,55 @@ fn one_layer(
     lp: &mut Lap,
 ) {
     // all but the experts in chunks of tokens whose intermediate results stay in the caches
+    // With the NPU, the next chunk is mixed early, so that its product can run meanwhile.
+    let npu = md.npu.as_ref().filter(|u| l < L && u.on.load(Relaxed));
+    let job = |t0: usize| npu?.job(l, t0 / CHUNK % 2, (n - t0).min(CHUNK));
+    let ready = |t0: usize, lp: &mut Lap| {
+        let (b, m) = (&b.from(t0), (n - t0).min(CHUNK));
+        mix(th, &ly.m1, b, 0, m, add, lp);
+        if let Some((_, x, _)) = job(t0) {
+            let x = P(x);
+            th.each(m.div_ceil(16), |g| unsafe {
+                let k = (m - g * 16).min(16);
+                std::ptr::copy_nonoverlapping(b.mix.at(g * 16 * D), x.at(g * 16 * D), k * D);
+            });
+        }
+    };
+    let start = |t0: usize| {
+        if let Some((i, ..)) = job(t0) {
+            th.one(|| npu.unwrap().start(l, t0 / CHUNK % 2, i));
+        }
+    };
+    if npu.is_some() {
+        ready(0, lp);
+        start(0);
+    }
     for t0 in (0..n).step_by(CHUNK) {
         let (b, m, pos) = (&b.from(t0), (n - t0).min(CHUNK), pos0 + t0);
+        let mut y = None;
         // the kernels differ for few tokens: a short last chunk is fine, its packed rows are its own
-        mix(th, &ly.m1, b, 0, m, add, lp);
+        if npu.is_none() {
+            mix(th, &ly.m1, b, 0, m, add, lp);
+        } else {
+            let next = t0 + CHUNK;
+            if next < n {
+                ready(next, lp);
+            }
+            if let Some((.., o)) = job(t0) {
+                th.one(|| npu.unwrap().wait());
+                y = Some(P(o));
+            }
+            if next < n {
+                start(next);
+            }
+        }
         match &ly.tok {
-            Tok::R(r) => rec(th, r, b, st, l - l / 4, m, lp),
-            Tok::A(a) => attn(th, md, a, b, st, l / 4, pos, m, false, lp),
+            Tok::R(r) => rec(th, r, b, st, l - l / 4, m, y, lp),
+            Tok::A(a) => attn(th, md, a, b, st, l / 4, pos, m, false, y, lp),
         }
         mix(th, &ly.m2, b, 0, m, true, lp);
     }
-    moe(th, &ly.moe, b, n, lp);
+    moe(th, md, l, &ly.moe, b, n, lp);
 }
 /// Which rows' logits a pass returns.
 #[derive(Clone, Copy, PartialEq)]
@@ -1294,10 +1367,10 @@ pub fn draft(
         matmul(th, &m.eh, &b.qe, 4 * n, b.res, D);
         let Tok::A(a) = &m.ly.tok else { unreachable!() };
         mix(th, &m.ly.m1, b, 0, n, false, &mut lp);
-        attn(th, md, a, b, st, 10, pos0, n, seen.is_none(), &mut lp);
+        attn(th, md, a, b, st, 10, pos0, n, seen.is_none(), None, &mut lp);
         let Some(seen) = seen else { return };
         mix(th, &m.ly.m2, b, 0, n, true, &mut lp);
-        moe(th, &m.ly.moe, b, n, &mut lp);
+        moe(th, md, L, &m.ly.moe, b, n, &mut lp);
         th.one(|| unsafe {
             combine(b, n - 1);
             if n > 1 {

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::*};
 
 /// Cores in the order threads take them: one owner of each cluster's matrix unit first, then the clusters in turn.
-const CORES: [usize; 18] = [6, 12, 0, 7, 13, 1, 8, 14, 2, 9, 15, 3, 10, 16, 4, 11, 17, 5];
+pub const CORES: [usize; 18] = [6, 12, 0, 7, 13, 1, 8, 14, 2, 9, 15, 3, 10, 16, 4, 11, 17, 5];
 #[repr(align(128))]
 struct Pad<T>(T);
 struct Sh {

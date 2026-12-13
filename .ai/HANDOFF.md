@@ -12,6 +12,7 @@ engines have been compared in two short rounds.
 
 ## Recently Completed
 
+- This branch (`npu`): a trial of the NPU for reading, off by default, not meant for `main` as it is.
 - `follow=1`: the server ends with its window, however that ends. Tested by closing the window and by killing its cmd.
 - `settings.txt` for the context length, port, pictures and drafts.
 - The comparison of this engine, ToRc and llama.cpp: `results/three-engines.txt`, README, FINDINGS.

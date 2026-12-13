@@ -8,6 +8,7 @@ mod json;
 mod kern;
 mod load;
 mod model;
+mod npu;
 mod pool;
 mod run;
 mod serve;
@@ -226,12 +227,18 @@ fn main() {
         return;
     }
     for round in 0..num("rounds", 2) {
+        // alternate=1: every other round without the NPU, to compare them under the same conditions
+        if let (Some(u), Some(_)) = (&r.md.npu, arg("alternate")) {
+            u.on.store(round % 2 == 1, std::sync::atomic::Ordering::Relaxed);
+            r.c.pt = if round % 2 == 1 { pt } else { 18 };
+        }
         r.st.clear();
         let t = Instant::now();
         r.read(&tk[..n], |_| true);
         let e = t.elapsed().as_secs_f64();
         println!("round {round}: read {n} tokens in {e:.2} s = {:.1} tok/s", n as f64 / e);
         prof(&r.b, n);
+        if let Some(u) = &r.md.npu { println!("  waited for the NPU {:.0} us/token", u.waited.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e3 / n as f64); }
         let h = r.logits(0).iter().fold(0u64, |h, x| (h ^ x.to_bits() as u64).wrapping_mul(0x100000001b3).rotate_left(5));
         println!("  last logits {h:016x}");
         let t = Instant::now();

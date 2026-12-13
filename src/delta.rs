@@ -91,9 +91,9 @@ unsafe fn update(s: *const f32, d: *mut f32, rows: usize, a: f32, e: *const f32,
     }
 }
 /// The causal convolution of token t over 64 channels, then SiLU. Rows are at x + t 64, the three before at h[0..3].
-pub unsafe fn conv64(t: usize, x: *const f32, h: [*const f32; 3], w: [*const f32; 4], y: *mut f32) {
+pub unsafe fn conv64(t: usize, x: *const f32, step: usize, h: [*const f32; 3], w: [*const f32; 4], y: *mut f32) {
     unsafe {
-        let a: [*const f32; 4] = std::array::from_fn(|i| if t + i < 3 { h[t + i] } else { x.add((t + i - 3) * 64) });
+        let a: [*const f32; 4] = std::array::from_fn(|i| if t + i < 3 { h[t + i] } else { x.add((t + i - 3) * step) });
         for c in (0..64).step_by(4) {
             let mut s = vmulq_f32(vld1q_f32(a[0].add(c)), vld1q_f32(w[0].add(c)));
             for k in 1..4 {
@@ -174,10 +174,10 @@ pub unsafe fn block(
     }
 }
 /// beta and alpha of value head h for the m tokens whose 64 raw values are at ba
-pub unsafe fn gates(ba: *const f32, h: usize, dt: f32, a: f32, m: usize) -> ([f32; B], [f32; B]) {
+pub unsafe fn gates(ba: *const f32, step: usize, h: usize, dt: f32, a: f32, m: usize) -> ([f32; B], [f32; B]) {
     let (mut be, mut al) = ([0f32; B], [0f32; B]);
     for t in 0..m {
-        let (b, x) = unsafe { (*ba.add(t * 64 + h), *ba.add(t * 64 + 32 + h) + dt) };
+        let (b, x) = unsafe { (*ba.add(t * step + h), *ba.add(t * step + 32 + h) + dt) };
         be[t] = sigmoid(b);
         al[t] = ((if x > 20.0 { x } else { x.exp().ln_1p() }) * a).exp();
     }
