@@ -1,0 +1,117 @@
+# Project Knowledge
+
+Lasting knowledge. What is going on right now is in [HANDOFF.md](HANDOFF.md).
+
+## Overview
+
+An inference engine for Qwen4-35B-A3B (Q4 GGUF) on an ASUS Zenbook A16, written from scratch to be as fast as possible there.
+It has a local server with a chat page and an OpenAI-style API.
+
+## Technology Stack
+
+- Rust 2024 edition, no crates, `aarch64-pc-windows-msvc`, `target-cpu=native`. NEON intrinsics and inline assembly (SME,
+  i8mm, f16).
+- Chat page: one HTML file with plain JavaScript, built into the program.
+- No database. The model is read from its GGUF files.
+- Test scripts: Bash (Git Bash) and Python's standard library. `scripts/compare.sh` also needs Node and ToRc.
+
+## Project Structure
+
+| | |
+|---|---|
+| `src/main.rs` | commands: `serve`, `run` (speed, logits dumps), `kl`, `tok`, `pool`, `kern` |
+| `src/serve.rs`, `page.html` | HTTP server, sampling, streaming, stop strings; the chat page |
+| `src/chat.rs`, `tok.rs`, `uniflags.rs`, `json.rs` | chat format and tool calls; tokenizer; Unicode table; JSON |
+| `src/run.rs` | `Runner`: reading prompts, kept states, drafting and verification |
+| `src/model.rs` | the forward pass, `State`, buffers, experts, n-grams, the draft block, `commit` |
+| `src/delta.rs`, `attn.rs` | DeltaNet in blocks of 16 tokens; attention kernels |
+| `src/kern.rs` | weight layouts, matrix kernels (SME, SMMLA, SDOT), rounding to int8 |
+| `src/load.rs`, `gguf.rs` | weights into this engine's layout; the GGUF reader |
+| `src/pool.rs`, `sys.rs` | pinned threads and barriers; Windows calls |
+| `tools/exact` | an early copy of the engine that can compute without 8-bit rounding: the reference for accuracy |
+| `tools/probe` | a benchmark of the machine (one file, `rustc -O -Ctarget-cpu=native`) |
+| `tests/tokens`, `tests/text` | token files (int32) and a long text |
+| `results`, `docs/FINDINGS.md` | raw measurements; what was learned |
+
+## Architecture
+
+**Model** (GGUF architecture `qwen4exp`): 40 layers and a draft block (`blk.40`), width 2048, four residual streams mixed
+before each block (hyper-connections), vocabulary 248,320. Every fourth layer is sparse attention, the rest Gated DeltaNet. Each
+layer has 256 experts, 8 used a token, and a shared one. An n-gram table lookup joins at layer 1.
+
+**Tensor types the loader takes**: experts Q4_K, Q5_K, Q6_K or Q8_0; the n-gram table Q5_0, 128 wide; the dense matrices are
+turned into int8 (Q8_0 in the tested file). Other types stop with a panic.
+
+**Sparse attention**: positions are grouped in pools of 4. A token attends to its 512 best pools and the 0 to 3 positions after
+the last whole pool. Up to 2,048 tokens that is everything, so **this path differs only past 2,048 tokens**.
+
+**Threads**: 18, pinned. `pool.run` starts one function on all threads for a whole forward pass; inside it they meet at
+spinning barriers and take items from a shared counter (`each`). Threads 0 to 2 own the three clusters' SME units. Idle
+threads spin 5 ms, then park.
+
+**Two paths**: passes of 1 to 4 tokens (`SMALL`, writing) use vector kernels on the Q4 weights; longer ones (reading) expand
+experts to int8 and use matrix kernels. They round differently, so their results differ a little: a
+greedy follow-up can differ in a near-tie from the same chat read afresh. Within one path the number
+of tokens a pass takes must not change a bit.
+
+**A chat request**: `serve::conn` parses it, a queue hands it to the one model thread, `chat::prompt` makes tokens,
+`Runner::prompt` goes on from the longest kept state, `Runner::write` runs passes (drafts, one check, `commit`), and the
+text goes back through a channel. A closed connection stops the work.
+
+**State**: DeltaNet's recurrent state can't be rolled back, so it is double-buffered for drafting and copied at prompt ends
+(8 copies of about 66 MB). Keys and values are kept by position in f16.
+
+**Memory**: about 24 GB. The 14 GB n-gram table stays on the SSD, mapped, with rows requested ahead; a low-priority thread also
+reads it once into the system's file cache (`A16_WARM=0` turns that off).
+
+**Environment**: `A16_MODEL` (scripts and `start.cmd`), `A16_WARM`, `TWO` (which second int8 planes are on; default 7, all).
+
+## Development Commands
+
+- Install: Rust and the Visual Studio C++ build tools for ARM64
+- Build: `cargo build --release`; the reference: `cd tools/exact && cargo build --release`
+- Start: `.\start.cmd`, then http://127.0.0.1:8190
+- Test: `target/release/a16.exe pool`, `bash scripts/accuracy.sh`; with the server running `python scripts/api.py` and
+  `python scripts/longchat.py`
+- Speed: `bash scripts/speed.sh`, `bash scripts/compare.sh`
+
+Expected from `accuracy.sh`: KL about 0.096 (short) and 0.086 (long), the same bits for 1, 3 and 4 a pass, one hash for all
+draft settings.
+
+## Important Decisions
+
+- **Judge accuracy against unrounded arithmetic, not another engine.** ToRc rounds too.
+- **CPU only.** SME and NEON together were fast enough; the NPU and GPU were not tried for this engine.
+- **One weight layout for SME and NEON**, with exact integer sums, so any core can do any piece.
+- **A second int8 plane only where it counts** (mixers' low rank, recurrent and attention outputs, experts' middle), and a
+  scale for every 512 columns. More planes cost time; fewer cost accuracy.
+- **Drafts with the model's own block**, their number chosen from probabilities and measured times.
+- **The server is for this machine only**: it listens on 127.0.0.1 and checks Host and Origin, so web pages can't use it.
+
+## Known Issues and Pitfalls
+
+Fixed, not to be repeated:
+- *Long chats, small passes*: work was split by the last token's number of positions, but past 2,048 tokens an earlier token of
+  the pass can have more. Its newest positions were skipped. Use the largest (`parts` in `model.rs`, `attn`).
+- *Waiting for the SSD in the writing loop*: n-gram rows are now requested on a helper thread.
+- *The draft block after a follow-up*: `write` must save the last token's streams (`tail`), or the next draft starts from old
+  ones.
+
+Approaches that failed:
+- One int8 scale a vector, or only finer scales without second planes: too inaccurate (KL 0.15).
+- Testing accuracy on famous text only: the model knows it by heart and it hides errors.
+- Checking accuracy only below 2,048 tokens: that missed the bug above.
+- Making references with `hp=64`: that switch does nothing in `tools/exact`. Exact is `hp=2` with `GOLD` unset.
+
+Environment:
+- Linker error 1104 means the path is too long.
+- In standby everything stops; a test that "hangs" may just have slept. Check the power log.
+- `panic = "abort"`: a panic anywhere ends the server.
+- The exact reference is an early copy of the engine; changes to the model's maths have to be made in both.
+
+## Conventions
+
+- Comments say what a thing is or why, in short plain sentences. Short names inside kernels.
+- `unsafe` is normal here; a slice from `P::sl` has one writer at a time.
+- Parallel work is written with `th.each(items, ...)` inside the one running region, not with new threads.
+- Numbers in the docs are measured, with the conditions given.

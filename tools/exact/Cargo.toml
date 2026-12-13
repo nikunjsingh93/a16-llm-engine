@@ -1,0 +1,12 @@
+[package]
+name = "a16-exact"
+version = "0.1.0"
+edition = "2024"
+description = "One model (Qwen4-35B-A3B), one machine (Zenbook A16, Snapdragon X2 Elite Extreme)"
+[dependencies]
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = 1

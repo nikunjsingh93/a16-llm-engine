@@ -1,0 +1,40 @@
+== a16 00:27:16
+alice: warm-up, run 1: read 596.1 write 51.3, run 2: read 604.8 write 48.7
+1k: warm-up, run 1: read 614.1 write 61.8, run 2: read 639.1 write 64.9
+4k: warm-up, run 1: read 621.4 write 61.9, run 2: read 614.5 write 58.3
+8k: warm-up, run 1: read 591.9 write 49.8, run 2: read 591.0 write 52.5
+16k: warm-up, run 1: read 567.7 write 63.5, run 2: read 567.1 write 56.6
+temperature 0: 1500 tokens, 56.2 tok/s, 736 of 1181 drafts right
+temperature 1: 1500 tokens, 54.2 tok/s, 706 of 1220 drafts right
+temperature 0: 1500 tokens, 55.3 tok/s, 728 of 1224 drafts right
+temperature 1: 1500 tokens, 55.6 tok/s, 739 of 1225 drafts right
+== torc 00:34:28
+alice: warm-up, run 1: read 174.1 write 27.5, run 2: read 179.6 write 26.7
+1k: warm-up, run 1: read 186.7 write 27.0, run 2: read 185.6 write 25.9
+4k: warm-up, run 1: read 176.7 write 25.2, run 2: read 175.2 write 25.0
+8k: warm-up, run 1: read 168.7 write 25.0, run 2: read 168.8 write 25.4
+16k: warm-up, run 1: read 163.1 write 24.6, run 2: read 162.2 write 24.8
+temperature 0: 1500 tokens, 26.1 tok/s, 0 of 0 drafts right
+temperature 1: 1500 tokens, 26.6 tok/s, 0 of 0 drafts right
+temperature 0: 1500 tokens, 26.5 tok/s, 0 of 0 drafts right
+temperature 1: 1500 tokens, 26.6 tok/s, 0 of 0 drafts right
+== a16 00:49:50
+alice: warm-up, run 1: read 579.7 write 48.0, run 2: read 574.5 write 49.5
+1k: warm-up, run 1: read 622.3 write 62.4, run 2: read 643.8 write 61.4
+4k: warm-up, run 1: read 615.4 write 56.2, run 2: read 612.9 write 54.2
+8k: warm-up, run 1: read 533.5 write 45.5, run 2: read 585.5 write 47.8
+16k: warm-up, run 1: read 562.7 write 59.2, run 2: read 572.3 write 58.8
+temperature 0: 1500 tokens, 55.6 tok/s, 738 of 1253 drafts right
+temperature 1: 1500 tokens, 54.2 tok/s, 709 of 1218 drafts right
+temperature 0: 1500 tokens, 55.4 tok/s, 727 of 1234 drafts right
+temperature 1: 1500 tokens, 55.7 tok/s, 739 of 1226 drafts right
+== torc 00:56:57
+alice: warm-up, run 1: read 174.7 write 26.5, run 2: read 183.4 write 26.7
+1k: warm-up, run 1: read 165.3 write 26.3, run 2: read 182.8 write 26.8
+4k: warm-up, run 1: read 179.0 write 24.4, run 2: read 175.0 write 24.9
+8k: warm-up, run 1: read 166.9 write 25.0, run 2: read 169.7 write 24.7
+16k: warm-up, run 1: read 163.9 write 24.7, run 2: read 164.0 write 24.9
+temperature 0: 1500 tokens, 26.2 tok/s, 0 of 0 drafts right
+temperature 1: 1500 tokens, 26.2 tok/s, 0 of 0 drafts right
+temperature 0: 1500 tokens, 26.4 tok/s, 0 of 0 drafts right
+temperature 1: 1500 tokens, 26.2 tok/s, 0 of 0 drafts right

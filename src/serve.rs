@@ -1,0 +1,409 @@
+//! An OpenAI-style HTTP server on this machine only, and its chat page. One reply is written at a time; others wait.
+use crate::chat::{self, Marks};
+use crate::json::{J, obj, s};
+use crate::load::Model;
+use crate::run::{Conf, Runner, Stats};
+use crate::tok::Tok;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+const NAME: &str = "qwen4-35b-a3b";
+#[derive(Clone, Copy)]
+struct Samp {
+    temp: f32,
+    top_k: usize,
+    top_p: f32,
+    min_p: f32,
+}
+struct Req {
+    msgs: Vec<J>,
+    tools: Vec<J>,
+    effort: String,
+    sp: Samp,
+    seed: u64,
+    max: usize,
+    stop: Vec<String>,
+    out: Sender<Ev>,
+}
+enum Ev {
+    Think(String),
+    Text(String),
+    Call(String, String),
+    Done { why: &'static str, read: usize, kept: usize, wrote: usize, tr: f64, tw: f64, st: Stats },
+    Fail(String),
+}
+/// A small random generator (splitmix64).
+struct Rng(u64);
+impl Rng {
+    fn unit(&mut self) -> f32 {
+        self.0 = self.0.wrapping_add(0x9E3779B97F4A7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+        ((z ^ (z >> 31)) >> 40) as f32 / (1u64 << 24) as f32
+    }
+}
+fn pick(l: &[f32], sp: &Samp, r: &mut Rng) -> u32 {
+    let k = if sp.temp <= 0.0 { 1 } else if sp.top_k == 0 { 1000 } else { sp.top_k.min(1000) };
+    // the k largest, by a threshold that rises as better ones come
+    let mut c: Vec<(f32, u32)> = Vec::with_capacity(2 * k + 64);
+    let mut th = f32::MIN;
+    for (b, x) in l.chunks(64).enumerate() {
+        if x.iter().fold(f32::MIN, |m, &v| m.max(v)) <= th {
+            continue;
+        }
+        c.extend(x.iter().enumerate().filter(|(_, v)| **v > th).map(|(i, v)| (*v, (b * 64 + i) as u32)));
+        if c.len() >= 2 * k {
+            c.select_nth_unstable_by(k - 1, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            c.truncate(k);
+            th = c[k - 1].0;
+        }
+    }
+    c.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    c.truncate(k);
+    if k == 1 {
+        return c[0].1;
+    }
+    let m = c[0].0;
+    let mut p: Vec<f32> = c.iter().map(|x| ((x.0 - m) / sp.temp).exp()).collect();
+    let sum: f32 = p.iter().sum();
+    let (mut n, mut acc) = (0, 0.0);
+    while n < p.len() && (n == 0 || (acc < sp.top_p && p[n] >= sp.min_p)) {
+        p[n] /= sum;
+        acc += p[n];
+        // min_p is relative to the best token, whose weight was 1
+        n += 1;
+    }
+    let mut x = r.unit() * acc;
+    for i in 0..n {
+        x -= p[i];
+        if x < 0.0 {
+            return c[i].1;
+        }
+    }
+    c[0].1
+}
+
+pub fn serve(md: &'static Model, tk: &Tok, c: Conf, ctx: usize, port: u16) {
+    let mut r = Runner::new(md, ctx, c);
+    let k = Marks::new(tk);
+    let (tx, rx) = channel::<Req>();
+    let l = TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|e| {
+        eprintln!("port {port}: {e}");
+        std::process::exit(1)
+    });
+    std::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let _ = conn(s, tx, ctx);
+            });
+        }
+    });
+    // the kernels' first use pages everything in
+    r.prompt(&[k.start, k.end], &[], |_| true);
+    println!("ready: http://127.0.0.1:{port} (chat page; API under /v1), context {ctx}");
+    while let Ok(q) = rx.recv() {
+        reply(&mut r, tk, &k, q);
+    }
+}
+fn reply(r: &mut Runner, tk: &Tok, k: &Marks, q: Req) {
+    let t = Instant::now();
+    let (mut p, keep) = chat::prompt(tk, k, &q.msgs, &q.tools, &q.effort);
+    let mut thinking = q.effort != "off";
+    p.push(k.think);
+    if !thinking {
+        p.push(k.unthink);
+    }
+    if p.len() + 8 > r.st.cap {
+        let _ = q.out.send(Ev::Fail(format!("the prompt has {} tokens; the context holds {}", p.len(), r.st.cap)));
+        return;
+    }
+    // an empty event asks whether anyone is still listening
+    let Some(kept) = r.prompt(&p, &keep, |_| q.out.send(Ev::Text(String::new())).is_ok()) else { return };
+    let tr = t.elapsed().as_secs_f64();
+    let t = Instant::now();
+    r.stats = Stats::default();
+    let mut rng = Rng(q.seed);
+    let mut next = vec![pick(r.logits(0), &q.sp, &mut rng)];
+    let (mut wrote, mut why) = (0, "stop");
+    // bytes of a character not whole yet; text that may be the start of a stop string; a call being written
+    let (mut part, mut held, mut call): (Vec<u8>, String, Option<String>) = (vec![], String::new(), None);
+    let mut called = false;
+    let longest = q.stop.iter().map(|s| s.len()).max().unwrap_or(0);
+    let mut v = vec![];
+    'all: loop {
+        for &id in &next {
+            wrote += 1;
+            if id == k.end || id == k.eot {
+                break 'all;
+            }
+            let mut ok = true;
+            if id == k.unthink {
+                thinking = false;
+            } else if id == k.call && !thinking {
+                if !held.is_empty() {
+                    let _ = q.out.send(Ev::Text(std::mem::take(&mut held)));
+                }
+                call = Some(String::new());
+            } else if let (true, Some(c)) = (id == k.uncall, &call) {
+                if let Some((n, a)) = chat::call(c, &q.tools) {
+                    called = true;
+                    ok = q.out.send(Ev::Call(n, a)).is_ok();
+                }
+                call = None;
+            } else {
+                part.extend_from_slice(tk.bytes(id));
+                // whole characters only
+                let whole = match std::str::from_utf8(&part) {
+                    Ok(_) => part.len(),
+                    Err(e) if e.error_len().is_none() => e.valid_up_to(),
+                    Err(_) => part.len(),
+                };
+                let x = String::from_utf8_lossy(&part[..whole]).into_owned();
+                part.drain(..whole);
+                if let Some(c) = &mut call {
+                    c.push_str(&x);
+                } else if thinking {
+                    ok = q.out.send(Ev::Think(x)).is_ok();
+                } else if longest == 0 {
+                    ok = q.out.send(Ev::Text(x)).is_ok();
+                } else {
+                    held += &x;
+                    if let Some(i) = q.stop.iter().filter_map(|s| held.find(s.as_str())).min() {
+                        held.truncate(i);
+                        break 'all;
+                    }
+                    let mut n = held.len().saturating_sub(longest - 1);
+                    while !held.is_char_boundary(n) {
+                        n -= 1;
+                    }
+                    if n > 0 {
+                        ok = q.out.send(Ev::Text(held.drain(..n).collect())).is_ok();
+                    }
+                }
+            }
+            if !ok {
+                return;
+            }
+            if wrote >= q.max {
+                why = "length";
+                break 'all;
+            }
+        }
+        if r.st.pos + 2 >= r.st.cap {
+            why = "length";
+            break;
+        }
+        r.write(*next.last().unwrap(), |l| pick(l, &q.sp, &mut rng), &mut v);
+        std::mem::swap(&mut next, &mut v);
+    }
+    if !held.is_empty() {
+        let _ = q.out.send(Ev::Text(held));
+    }
+    let tw = t.elapsed().as_secs_f64();
+    if called && why == "stop" {
+        why = "tool_calls";
+    }
+    let n = p.len();
+    println!(
+        "read {} tokens ({kept} kept) in {tr:.2} s = {:.0} tok/s; wrote {wrote} in {tw:.2} s = {:.1} tok/s; {} of {} drafts right in {} passes; ms a pass: chain {:.1}, pass {:.1}, pick {:.1}, commit {:.1}, draft {:.1}",
+        n, (n - kept) as f64 / tr, wrote as f64 / tw, r.stats.accepted, r.stats.drafted, r.stats.passes,
+        r.stats.t[0] * 1e3 / r.stats.passes.max(1) as f64, r.stats.t[1] * 1e3 / r.stats.passes.max(1) as f64,
+        r.stats.t[2] * 1e3 / r.stats.passes.max(1) as f64, r.stats.t[3] * 1e3 / r.stats.passes.max(1) as f64,
+        r.stats.t[4] * 1e3 / r.stats.passes.max(1) as f64
+    );
+    let _ = q.out.send(Ev::Done { why, read: n, kept, wrote, tr, tw, st: r.stats });
+}
+
+fn send(w: &mut TcpStream, code: &str, ty: &str, b: &[u8]) -> std::io::Result<()> {
+    write!(w, "HTTP/1.1 {code}\r\nContent-Type: {ty}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", b.len())?;
+    w.write_all(b)
+}
+fn fail(w: &mut TcpStream, m: &str) -> std::io::Result<()> {
+    let e = obj([("error", obj([("message", s(m)), ("type", s("invalid_request_error"))]))]);
+    send(w, "400 Bad Request", "application/json", e.text(false).as_bytes())
+}
+fn conn(mut w: TcpStream, tx: Sender<Req>, ctx: usize) -> std::io::Result<()> {
+    w.set_nodelay(true)?;
+    let mut r = BufReader::new(w.try_clone()?);
+    let mut line = String::new();
+    r.read_line(&mut line)?;
+    let mut it = line.split_whitespace();
+    let (method, path) = (it.next().unwrap_or("").to_string(), it.next().unwrap_or("").to_string());
+    let (mut len, mut host, mut origin, mut json) = (0usize, String::new(), None, false);
+    loop {
+        line.clear();
+        if r.read_line(&mut line)? == 0 || line.trim().is_empty() {
+            break;
+        }
+        let Some((k, v)) = line.split_once(':') else { continue };
+        match k.to_ascii_lowercase().as_str() {
+            "content-length" => len = v.trim().parse().unwrap_or(0),
+            "host" => host = v.trim().to_string(),
+            "origin" => origin = Some(v.trim().to_string()),
+            "content-type" => json = v.contains("json"),
+            _ => {}
+        }
+    }
+    // pages of other sites can't use the model: neither by name tricks (Host) nor directly (Origin)
+    let local = |h: &str| matches!(h.rsplit_once(':').map_or(h, |x| x.0), "127.0.0.1" | "localhost");
+    let from = origin.as_deref().is_none_or(|o| o.split_once("://").is_some_and(|x| local(x.1)));
+    if !local(&host) || !from {
+        return send(&mut w, "403 Forbidden", "text/plain", b"this server answers this machine only");
+    }
+    let path = path.split('?').next().unwrap_or("");
+    match (method.as_str(), path) {
+        ("GET", "/") => send(&mut w, "200 OK", "text/html; charset=utf-8", include_bytes!("page.html")),
+        ("GET", "/health") => send(&mut w, "200 OK", "application/json", b"{\"status\":\"ok\"}"),
+        ("GET", "/v1/models") => {
+            let m = obj([("id", s(NAME)), ("object", s("model")), ("context_length", J::Num(ctx as f64))]);
+            let l = obj([("object", s("list")), ("data", J::Arr(vec![m]))]);
+            send(&mut w, "200 OK", "application/json", l.text(false).as_bytes())
+        }
+        ("POST", "/v1/chat/completions") => {
+            if len > 64 << 20 || !json {
+                return fail(&mut w, "send JSON (Content-Type: application/json), at most 64 MB");
+            }
+            let mut b = vec![0; len];
+            r.read_exact(&mut b)?;
+            let Some(q) = std::str::from_utf8(&b).ok().and_then(J::parse) else { return fail(&mut w, "not JSON") };
+            chat_api(w, q, tx)
+        }
+        _ => send(&mut w, "404 Not Found", "text/plain", b"no such page"),
+    }
+}
+fn chat_api(mut w: TcpStream, q: J, tx: Sender<Req>) -> std::io::Result<()> {
+    let msgs = q.get("messages").arr().to_vec();
+    if msgs.is_empty() {
+        return fail(&mut w, "messages is missing");
+    }
+    let image = |m: &J| m.get("content").arr().iter().any(|p| p.get("type").str().is_some_and(|t| t != "text"));
+    if msgs.iter().any(image) {
+        return fail(&mut w, "this engine reads text only");
+    }
+    let f = |k: &str, d: f64| q.get(k).num().unwrap_or(d);
+    let think = q.get("chat_template_kwargs").get("enable_thinking").bool();
+    let effort = match (think, q.get("reasoning_effort").str()) {
+        (Some(false), _) | (_, Some("off" | "none" | "minimal")) => "off",
+        (_, Some("low")) => "low",
+        (_, Some("xhigh" | "max")) => "xhigh",
+        _ => "high",
+    };
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let (out, rx) = channel();
+    let max = q.get("max_completion_tokens").num().or(q.get("max_tokens").num()).filter(|&x| x >= 1.0);
+    let stop = match q.get("stop") {
+        J::Str(x) => vec![x.clone()],
+        a => a.arr().iter().filter_map(|x| x.str().map(|x| x.to_string())).collect(),
+    };
+    let none = q.get("tool_choice").str() == Some("none");
+    let req = Req {
+        msgs,
+        tools: if none { vec![] } else { q.get("tools").arr().to_vec() },
+        effort: effort.to_string(),
+        sp: Samp {
+            temp: f("temperature", 1.0) as f32,
+            top_k: f("top_k", 20.0).max(0.0) as usize,
+            top_p: f("top_p", 0.95) as f32,
+            min_p: f("min_p", 0.0) as f32,
+        },
+        seed: q.get("seed").num().map_or(now.as_nanos() as u64, |x| x as i64 as u64),
+        max: max.map_or(usize::MAX, |x| x as usize),
+        stop: stop.into_iter().filter(|x| !x.is_empty()).collect(),
+        out,
+    };
+    if tx.send(req).is_err() {
+        return send(&mut w, "503 Service Unavailable", "text/plain", b"stopping");
+    }
+    let id = format!("chatcmpl-{:x}", now.as_nanos());
+    let head = |kind: &str| {
+        vec![
+            ("id".to_string(), s(&id)),
+            ("object".to_string(), s(kind)),
+            ("created".to_string(), J::Num(now.as_secs() as f64)),
+            ("model".to_string(), s(NAME)),
+        ]
+    };
+    if q.get("stream").bool() == Some(true) { stream(w, rx, &head) } else { whole(w, rx, &head) }
+}
+fn call_json(i: usize, n: String, a: String) -> J {
+    let f = obj([("name", J::Str(n)), ("arguments", J::Str(a))]);
+    obj([("index", J::Num(i as f64)), ("id", s(&format!("call_{i}"))), ("type", s("function")), ("function", f)])
+}
+fn usage(read: usize, kept: usize, wrote: usize, tr: f64, tw: f64, st: Stats) -> [(String, J); 2] {
+    let n = |x: usize| J::Num(x as f64);
+    let r = |x: f64| J::Num((x * 10.0).round() / 10.0);
+    let u = obj([
+        ("prompt_tokens", n(read)),
+        ("completion_tokens", n(wrote)),
+        ("total_tokens", n(read + wrote)),
+        ("prompt_tokens_details", obj([("cached_tokens", n(kept))])),
+    ]);
+    let t = obj([
+        ("prompt_ms", r(tr * 1e3)),
+        ("prompt_per_second", r((read - kept) as f64 / tr)),
+        ("predicted_ms", r(tw * 1e3)),
+        ("predicted_per_second", r(wrote as f64 / tw)),
+        ("draft_n", n(st.drafted)),
+        ("draft_n_accepted", n(st.accepted)),
+    ]);
+    [("usage".to_string(), u), ("timings".to_string(), t)]
+}
+fn stream(mut w: TcpStream, rx: Receiver<Ev>, head: &dyn Fn(&str) -> Vec<(String, J)>) -> std::io::Result<()> {
+    write!(w, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?;
+    let chunk = |d: J, why: J, more: Vec<(String, J)>| {
+        let mut o = head("chat.completion.chunk");
+        o.push(("choices".into(), J::Arr(vec![obj([("index", J::Num(0.0)), ("delta", d), ("finish_reason", why)])])));
+        o.extend(more);
+        format!("data: {}\n\n", J::Obj(o).text(false))
+    };
+    w.write_all(chunk(obj([("role", s("assistant"))]), J::Null, vec![]).as_bytes())?;
+    let mut calls = 0;
+    for e in rx {
+        let x = match e {
+            // (a comment line: fails once the client is gone)
+            Ev::Text(x) | Ev::Think(x) if x.is_empty() => ":\n\n".to_string(),
+            Ev::Text(x) => chunk(obj([("content", J::Str(x))]), J::Null, vec![]),
+            Ev::Think(x) => chunk(obj([("reasoning_content", J::Str(x))]), J::Null, vec![]),
+            Ev::Call(n, a) => {
+                calls += 1;
+                chunk(obj([("tool_calls", J::Arr(vec![call_json(calls - 1, n, a)]))]), J::Null, vec![])
+            }
+            Ev::Done { why, read, kept, wrote, tr, tw, st } => {
+                chunk(obj([]), s(why), usage(read, kept, wrote, tr, tw, st).into()) + "data: [DONE]\n\n"
+            }
+            Ev::Fail(m) => format!("data: {}\n\n", obj([("error", obj([("message", J::Str(m))]))]).text(false)),
+        };
+        w.write_all(x.as_bytes())?;
+    }
+    Ok(())
+}
+fn whole(mut w: TcpStream, rx: Receiver<Ev>, head: &dyn Fn(&str) -> Vec<(String, J)>) -> std::io::Result<()> {
+    let (mut text, mut think, mut calls) = (String::new(), String::new(), vec![]);
+    for e in rx {
+        match e {
+            Ev::Text(x) => text += &x,
+            Ev::Think(x) => think += &x,
+            Ev::Call(n, a) => calls.push(call_json(calls.len(), n, a)),
+            Ev::Fail(m) => return fail(&mut w, &m),
+            Ev::Done { why, read, kept, wrote, tr, tw, st } => {
+                let mut m = vec![("role".to_string(), s("assistant")), ("content".to_string(), s(text.trim_start()))];
+                if !think.is_empty() {
+                    m.push(("reasoning_content".into(), s(&think)));
+                }
+                if !calls.is_empty() {
+                    m.push(("tool_calls".into(), J::Arr(std::mem::take(&mut calls))));
+                }
+                let mut o = head("chat.completion");
+                let c = obj([("index", J::Num(0.0)), ("message", J::Obj(m)), ("finish_reason", s(why))]);
+                o.push(("choices".into(), J::Arr(vec![c])));
+                o.extend(usage(read, kept, wrote, tr, tw, st));
+                return send(&mut w, "200 OK", "application/json", J::Obj(o).text(false).as_bytes());
+            }
+        }
+    }
+    send(&mut w, "500 Internal Server Error", "text/plain", b"the reply was cut off")
+}

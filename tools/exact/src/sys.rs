@@ -1,0 +1,54 @@
+//! The few Windows calls the engine needs: big allocations, file mappings, prefetch and thread pinning.
+use std::ffi::c_void;
+type H = isize;
+#[repr(C)]
+struct Range { p: *const c_void, n: usize }
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn VirtualAlloc(a: *mut c_void, n: usize, t: u32, p: u32) -> *mut c_void;
+    fn SetThreadAffinityMask(h: H, m: usize) -> usize;
+    fn SetThreadPriority(h: H, p: i32) -> i32;
+    fn GetCurrentThread() -> H;
+    fn GetCurrentProcess() -> H;
+    fn CreateFileMappingW(f: H, s: *const c_void, p: u32, hi: u32, lo: u32, n: *const u16) -> H;
+    fn MapViewOfFile(m: H, a: u32, hi: u32, lo: u32, n: usize) -> *mut c_void;
+    fn UnmapViewOfFile(p: *const c_void) -> i32;
+    fn PrefetchVirtualMemory(h: H, n: usize, r: *const Range, f: u32) -> i32;
+}
+
+/// Zeroed, 64 KiB aligned memory that lives as long as the process.
+pub fn alloc<T>(n: usize) -> *mut T {
+    let p = unsafe { VirtualAlloc(std::ptr::null_mut(), (n * size_of::<T>()).max(1), 0x3000, 4) };
+    assert!(!p.is_null(), "out of memory: {} MB", (n * size_of::<T>()) >> 20);
+    p as *mut T
+}
+pub fn pin(core: usize) {
+    unsafe {
+        SetThreadAffinityMask(GetCurrentThread(), 1 << core);
+        SetThreadPriority(GetCurrentThread(), 1);
+    }
+}
+pub struct Map { pub p: *const u8, pub n: usize }
+unsafe impl Send for Map {}
+unsafe impl Sync for Map {}
+impl Map {
+    pub fn open(path: &std::path::Path) -> std::io::Result<Map> {
+        use std::os::windows::io::AsRawHandle;
+        let f = std::fs::File::open(path)?;
+        let n = f.metadata()?.len() as usize;
+        unsafe {
+            let m = CreateFileMappingW(f.as_raw_handle() as H, std::ptr::null(), 2, 0, 0, std::ptr::null());
+            if m == 0 { return Err(std::io::Error::last_os_error()); }
+            let p = MapViewOfFile(m, 4, 0, 0, 0);
+            if p.is_null() { return Err(std::io::Error::last_os_error()); }
+            Ok(Map { p: p as *const u8, n })
+        }
+    }
+    pub fn all(&self) -> &[u8] { unsafe { std::slice::from_raw_parts(self.p, self.n) } }
+    /// Asks the OS to read these byte ranges in one go, many requests deep.
+    pub fn prefetch(&self, r: &[(usize, usize)]) {
+        let v: Vec<Range> = r.iter().map(|&(o, n)| Range { p: unsafe { self.p.add(o) } as *const c_void, n }).collect();
+        if !v.is_empty() { unsafe { PrefetchVirtualMemory(GetCurrentProcess(), v.len(), v.as_ptr(), 0); } }
+    }
+}
+impl Drop for Map { fn drop(&mut self) { unsafe { UnmapViewOfFile(self.p as *const c_void); } } }

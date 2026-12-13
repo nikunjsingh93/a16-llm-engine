@@ -1,0 +1,7 @@
+target/
+*.exe
+*.pdb
+*.f32
+*.log
+__pycache__/
+.env
