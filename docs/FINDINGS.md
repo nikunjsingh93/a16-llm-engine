@@ -134,9 +134,36 @@ This project was prompted by two things.
 - [arXiv 2612.03253](https://arxiv.org/html/2612.03253v1), WeaveLayer, is about serving on data-centre GPUs. What carries over
   is the method: code written by AI agents, checked at every step against a trusted reference.
 
+## The NPU as a helper for reading (a trial, branch `npu`)
+
+`npu=1 pt=17` lets the laptop's NPU (Hexagon v81) work ahead of the CPU, through ggml's Hexagon backend as the GenieX CLI installs
+it. It is off by default. It computes the recurrent and attention layers' input products for the next 512 tokens while the CPU works
+on the 512 before, and the shared expert while the CPU runs the routed ones.
+
+Tokens a second reading, medians, the NPU switched on and off between rounds of one run (`alternate=1`):
+
+| Prompt | CPU (18 threads) | CPU (17) and NPU | |
+|---|---|---|---|
+| 900 | 656 | 685 | +4.5% |
+| 3,988 | 616 | 639 | +3.7% |
+| 8,103 | 598 | 639 | +6.9% |
+
+- Alone, the NPU does about 8 T products a second on large matrices, 2 T on 64 tokens at a time (how routed experts come). Beside the
+  busy CPU it does 4 to 5 T.
+- The two input products fell from 174 to 52 us a token, but about half of that was lost: other steps slow down, as memory is shared
+  and one core must stay free. With 18 reading threads the NPU's helper thread starves and reading falls to 360 a second.
+- The shared expert gained only about 10 us of 450.
+- Accuracy is the same: KL 0.088 against the exact reference (0.086 without), top choice 531 of 600 (530).
+- It takes about 1.3 GB more memory.
+
+About the backend: a graph is only queued until someone waits for it, so a helper thread waits. Its NPU side takes at most 64
+buffers and dies at the next one, so all weights are in one. If it fails, it ends the whole process.
+
+Not measured: battery use, writing with `npu=1`, very long chats. Not tried: the busiest routed experts on the NPU.
+
 ## Ideas not tried
 
 - Helper threads that expand experts for the SME threads while reading.
 - bf16 keys and values (BFMMLA) for attention.
 - A cheaper first pass over the output layer when writing.
-- The laptop's NPU or GPU. This engine uses neither. llama.cpp's reading speed on the GPU suggests it could help with prompts.
+- The laptop's GPU.

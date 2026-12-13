@@ -102,7 +102,9 @@ draft settings.
 ## Important Decisions
 
 - **Judge accuracy against unrounded arithmetic, not another engine.** ToRc rounds too.
-- **CPU only.** SME and NEON together were fast enough; the NPU and GPU were not tried for this engine.
+- **CPU only.** SME and NEON together were fast enough; the NPU was tried on branch `npu` (`src/npu.rs`, not in
+  `main`): reading 4 to 7% faster, not worth its memory and the dependence on GenieX. See FINDINGS. The GPU was not tried with this
+  engine; it shares the same memory, and llama.cpp on it reads slower (336 tokens a second) than this engine does on the CPU.
 - **One weight layout for SME and NEON**, with exact integer sums, so any core can do any piece.
 - **A second int8 plane only where it counts** (mixers' low rank, recurrent and attention outputs, experts' middle), and a
   scale for every 512 columns. More planes cost time; fewer cost accuracy.

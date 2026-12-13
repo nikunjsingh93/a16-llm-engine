@@ -12,6 +12,7 @@ engines have been compared in two short rounds.
 
 ## Recently Completed
 
+- A trial of the NPU for reading, on branch `npu`: works, 4 to 7% faster, left out of `main`. Figures and pitfalls are in FINDINGS.
 - `follow=1`: the server ends with its window, however that ends. Tested by closing the window and by killing its cmd.
 - `settings.txt` for the context length, port, pictures and drafts.
 - The comparison of this engine, ToRc and llama.cpp: `results/three-engines.txt`, README, FINDINGS.
@@ -29,12 +30,18 @@ New: `src/vision.rs`, `src/image.rs`, `scripts/pictures.py`, `scripts/vision-che
 
 ## Work in Progress
 
-None.
+None. Branch `npu` is finished as a trial and not meant to be merged as it is.
 
 ## Known Issues
 
 No known bugs. Not tested: battery power, other Qwen4-35B-A3B files, many clients at once. Accuracy on text is slightly below
 ToRc's (KL 0.096 against 0.079 on short text, 0.086 against 0.064 past position 3,000).
+
+## Verification, NPU trial and `follow=1` (2026-12-13)
+
+- Branch `npu`: `accuracy.sh`'s long text with `npu=1 pt=17`: KL 0.088, top-1 531/600. With the NPU off, the last logits have the same
+  hash as before. `cargo test --release`: 6 pass. The whole of `accuracy.sh` was not run there. Speed: FINDINGS.
+- `follow=1`: the window closed, and its cmd killed: no server left either time.
 
 ## Verification, settings and comparison (2026-12-13)
 
@@ -86,12 +93,16 @@ Earlier in the same session, with the same engine code:
 2. If better numbers are wanted: `scripts/compare.sh` without QUICK (over an hour, AC power, nothing else running). ToRc needs the
    model converted first (`torc convert-gguf`, about a minute, 36 GB).
 3. Check llama.cpp's replies on the GPU before quoting its speed there as usable.
-4. Try the speed ideas at the end of `docs/FINDINGS.md`, one at a time, with `accuracy.sh` after each.
+4. Measure where the time goes in chats of 50,000 to 100,000 tokens: most tuning used prompts up to about 8,000. Then try the speed
+   ideas at the end of `docs/FINDINGS.md`, one at a time, with `accuracy.sh` after each.
 5. Later, as the owner wishes: a version for the Galaxy S26 Ultra. Memory is the main obstacle (24 GB here), and the kernels
    would have to be written for its NPU. Treat it as a separate engine that shares the design and the tests.
 
 ## Additional Context
 
+- The owner runs a copy of `a16.exe` from the model's folder: a new build reaches it only when copied there. Ask first.
+- Stage files by name, not `git add -A`: untracked `bench/`, `engine/`, `probe/` and `tok/` folders (early copies and test scripts) may
+  lie in the owner's clone. They are not part of the project, and some hold machine paths.
 - The model files are not in the repository; they can lie in its folder (see PROJECT.md).
 - `scripts/accuracy.sh` makes its references on the first run (about 10 minutes) in `target/check`, about 3.6 GB with the dumps.
 - `scripts/compare.sh` needs the model converted to ToRc's format (36 GB).
