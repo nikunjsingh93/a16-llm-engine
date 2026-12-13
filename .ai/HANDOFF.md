@@ -80,8 +80,8 @@ Earlier in the same session, with the same engine code:
 
 ## Next Steps
 
-1. Other quantizations, Unsloth's UD-Q4_K_M first: it needs IQ4_NL for the n-gram table, IQ4_XS experts, and Q5_K and BF16 dense
-   tensors. The owner has been asked.
+1. Other quantizations only if the owner wants them. Unsloth's UD-Q4_K_M (the original weights, 35.2 GB, 4.99 bits a weight against
+   5.47 here) needs IQ4_NL for the n-gram table, IQ4_XS experts, and Q5_K and BF16 dense tensors.
 2. If better numbers are wanted: `scripts/compare.sh` without QUICK (over an hour, AC power, nothing else running). ToRc needs the
    model converted first (`torc convert-gguf`, about a minute, 36 GB).
 3. Check llama.cpp's replies on the GPU before quoting its speed there as usable.
@@ -91,6 +91,6 @@ Earlier in the same session, with the same engine code:
 
 ## Additional Context
 
-- The model files are not in the repository; `A16_MODEL` points to them.
+- The model files are not in the repository; they can lie in its folder (see PROJECT.md).
 - `scripts/accuracy.sh` makes its references on the first run (about 10 minutes) in `target/check`, about 3.6 GB with the dumps.
 - `scripts/compare.sh` needs the model converted to ToRc's format (36 GB).

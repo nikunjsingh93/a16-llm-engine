@@ -61,7 +61,7 @@ How it works, what was tried, and what the numbers do and don't show: [docs/FIND
 - About 24 GB of free memory (30 GB for a full 128k context) and 39 GB of disk, on an SSD.
 - The model as GGUF in two parts. It was made and tested with
   `Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf` and its second part (the "Atomic" Q4_K_M). The model is not
-  in this repository. Other Qwen4-35B-A3B files work only if their tensors have the types described in
+  in this repository: it is AtomicChat's AD-Q4_K_M on Hugging Face. Other Qwen4-35B-A3B files work only if their tensors have the types described in
   [.ai/PROJECT.md](.ai/PROJECT.md).
 - For pictures, its vision file, `mmproj-Qwen4-35B-A3B-F16.gguf`, in the same folder. Without it the engine reads text only.
 - To build: [Rust](https://rustup.rs) for `aarch64-pc-windows-msvc` and the Visual Studio C++ build tools for ARM64.
@@ -74,17 +74,14 @@ cd a16-llm-engine
 cargo build --release
 ```
 
-Tell it where the first part of the model is, unless it is in `Documents\Models\Qwen4-35B-Atomic`:
-
-```powershell
-$env:A16_MODEL = "D:\models\Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf"
-```
-
-Then start it and open <http://127.0.0.1:8190> after about 20 seconds:
+Put the model's files in this same folder: both `.gguf` parts, and the `mmproj` file if you want pictures. Nothing has to be
+converted or set. Then start it and open <http://127.0.0.1:8190> after about 20 to 45 seconds:
 
 ```powershell
 .\start.cmd
 ```
+
+Files you keep elsewhere are found too if they are in `Documents\Models\Qwen4-35B-Atomic`, or if `A16_MODEL` names the first part.
 
 Ctrl+C stops it. **To change the context length, port and so on, edit [settings.txt](settings.txt)** and start it again. Numbers
 may be written as `128k`; a wrong line is named and nothing starts. Options can also go after the command, and win over the file:
@@ -123,7 +120,7 @@ It answers this computer only, one reply at a time (others wait).
 
 ## Tests
 
-In Git Bash. The scripts find the model by `A16_MODEL`.
+In Git Bash. The scripts find the model as `start.cmd` does.
 
 | | |
 |---|---|

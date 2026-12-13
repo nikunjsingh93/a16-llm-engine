@@ -81,7 +81,10 @@ With a 131,072 context the keys and values take up to about 4 GB more.
 **Settings**: `settings.txt`, given as `settings=<file>` by `start.cmd`, is checked line by line (`settings` in `main.rs`; a new
 setting needs its range there). The command line wins over it.
 
-**Environment**: `A16_MODEL` (scripts and `start.cmd`), `A16_WARM`, `TWO` (which second int8 planes are on; default 7, all).
+**Finding the model** (`start.cmd`, `scripts/common.sh`): `A16_MODEL`, else `*-00001-of-*.gguf` in the repository's folder (ignored by
+Git), else `Documents\Models\Qwen4-35B-Atomic`.
+
+**Environment**: `A16_MODEL`, `A16_WARM`, `TWO` (which second int8 planes are on; default 7, all).
 
 ## Development Commands
 
