@@ -96,7 +96,9 @@ If the linker fails with error 1104, the folder's path is too long: clone to a s
 
 `http://127.0.0.1:8190/v1/chat/completions`, as OpenAI's: streaming, `tools`, `stop`, `temperature`, `top_p`, `top_k`,
 `min_p`, `seed`, `max_tokens`, and `reasoning_effort` (`off`, `low`, `high`, `xhigh`). Also `/v1/models` and `/health`.
-Replies carry `timings` with the speeds.
+Replies carry `timings` with the speeds and the number of prompt tokens kept from before. Tool calls are streamed while they are
+written, so a long file shows as it comes. With `return_progress` a stream also reports how much of the prompt is read and
+how much was cached, as llama.cpp's does. `/v1/models` names the context, pictures and thinking levels (`low`, `high`, `xhigh`).
 
 ```powershell
 $body = @{ messages = @(@{ role = "user"; content = "Why is the sky blue?" }); reasoning_effort = "off" } | ConvertTo-Json -Depth 5
@@ -120,6 +122,7 @@ In Git Bash. The scripts find the model by `A16_MODEL`.
 | `bash scripts/accuracy.sh` | accuracy against arithmetic without rounding; needs `tools/exact` built |
 | `bash scripts/speed.sh` | speed without the server |
 | `python scripts/api.py` | the running server: follow-ups, code, thinking, tools |
+| `python scripts/agent.py` | the running server as an agent's app uses it: streamed calls, progress, kept chats, cancelling |
 | `python scripts/longchat.py` | the running server: recall in 16,000 tokens, kept state, a client that leaves |
 | `python scripts/pictures.py` | the running server: questions about pictures it makes (needs Pillow) |
 | `python scripts/vision-check.py` | the vision tower against a numpy version (needs numpy and Pillow) |

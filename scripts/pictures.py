@@ -32,7 +32,7 @@ T=[("red",[red],"What colour is this picture? One word.",["red"]),
 if __name__=="__main__":
     for a in sys.argv[1:]: x,u,t,e=ask([{"role":"user","content":[part(a),{"type":"text","text":"Describe this picture in detail."}]}]); print(ascii(x),u["prompt_tokens"],"tokens",f"{e:.1f} s")
     bad=0
-    for n,im,q,w in T:
+    for n,im,q,w in T[2:5] if os.environ.get("QUICK") else T:
         x,u,t,e=ask([{"role":"user","content":[part(i) for i in im]+[{"type":"text","text":q}]}]); miss=[k for k in w if k not in x.lower()]; bad+=bool(miss)
         print("WRONG" if miss else "right",f"{n}: {u['prompt_tokens']} tokens, {e:.1f} s:",ascii(x),miss or "",flush=True)
     h=[{"role":"user","content":[part(note),{"type":"text","text":"What is the invoice number?"}]}]; x,*_=ask(h); h+=[{"role":"assistant","content":x},{"role":"user","content":"And when is it due?"}]

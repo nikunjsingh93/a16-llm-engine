@@ -12,6 +12,8 @@ the owner asked to stop it for now.
 
 ## Recently Completed
 
+- For agents' apps (JoltDesk): calls streamed as they are written, thinking levels, context and pictures in `/v1/models`, reading
+  progress with the cached count, ids unique to each call, chats kept in spite of its permission note. Test: `scripts/agent.py`.
 - Pictures: `src/vision.rs` (the tower), `src/image.rs` (decoding), pictures as token ids in `State`, the API and the chat page.
 - A 128k context tried with 8k and 125k prompts.
 - llama.cpp b13171 tuned on this laptop, and `scripts/compare.sh` extended to three engines.
@@ -32,6 +34,13 @@ shows ToRc's numbers from the night before and llama.cpp's tuning runs, and says
 No known bugs. Not tested: battery power, other Qwen4-35B-A3B files, many clients at once. Accuracy on text is slightly below
 ToRc's (KL 0.096 against 0.079 on short text, 0.086 against 0.064 past position 3,000).
 
+## Verification, calls and progress (2026-12-13)
+
+- `scripts/agent.py`: all right (a file of 8 kB in 2,648 pieces, at most 0.15 s apart; freed 1.3 s after a client left in a call).
+- `cargo test --release`: 5 pass. `scripts/pictures.py` with `QUICK=1`: all right on this build; the full set passed on the one before.
+- JoltDesk's own detection code against the server: levels, pictures and 131,072 context found. Not tried in its window.
+- `accuracy.sh` was not run again: the forward pass was not touched.
+
 ## Verification, pictures and long context (2026-12-13)
 
 - `bash scripts/accuracy.sh`: the same numbers as before pictures: KL 0.096 and 0.086, the same bits for 1, 3 and 4 a pass, one
@@ -39,8 +48,7 @@ ToRc's (KL 0.096 against 0.079 on short text, 0.086 against 0.064 past position 
 - `cargo test --release`: 4 tests pass.
 - The tower against `vision-check.py` on three pictures: see FINDINGS.
 - `scripts/pictures.py`: all right. Broken files, web addresses and extreme shapes: refused or answered sensibly. The chat page in a
-  browser: a dropped picture and a question about it. These ran before the last changes to `image.rs` (transparency, more PNG kinds,
-  JPEG colour, progressive scans), which only the decoder's own tests have covered since.
+  browser: a dropped picture and a question about it. Run again on the final decoder: all right.
 - 128k: 125,001 tokens read, three of four hidden notes confirmed (the kept reply ends before the fourth), then a right follow-up.
 
 ## Verification, first version
@@ -64,8 +72,9 @@ Earlier in the same session, with the same engine code:
 
 ## Next Steps
 
-1. Run `scripts/pictures.py` once more with the current build.
-2. Run `scripts/compare.sh` to its end (over an hour, on AC power, nothing else running), save it in `results/`, and replace the
+1. Other quantizations, Unsloth's UD-Q4_K_M first: it needs IQ4_NL for the n-gram table, IQ4_XS experts, and Q5_K and BF16 dense
+   tensors. The owner has been asked.
+2. Run `QUICK=1 scripts/compare.sh` (about a quarter of an hour; over an hour without QUICK; on AC power, nothing else running), save it in `results/`, and replace the
    README's tables with one for all three. ToRc needs the model converted first (`torc convert-gguf`, about a minute, 36 GB).
 3. Check llama.cpp's replies on the GPU before quoting its speed there as usable.
 4. Try the speed ideas at the end of `docs/FINDINGS.md`, one at a time, with `accuracy.sh` after each.

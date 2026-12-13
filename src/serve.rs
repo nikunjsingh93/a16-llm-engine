@@ -1,5 +1,5 @@
 //! An OpenAI-style HTTP server on this machine only, and its chat page. One reply is written at a time; others wait.
-use crate::chat::{self, Marks};
+use crate::chat::{self, Bit, Live, Marks};
 use crate::image::{self, Pixmap};
 use crate::json::{J, obj, s};
 use crate::load::Model;
@@ -33,7 +33,11 @@ struct Req {
 enum Ev {
     Think(String),
     Text(String),
-    Call(String, String),
+    /// a call's name, then its arguments' JSON text in pieces
+    Call(String),
+    Args(String),
+    /// the prompt's tokens, those kept from before, those read, and the seconds since the request
+    Read(usize, usize, usize, f64),
     Done { why: &'static str, read: usize, kept: usize, wrote: usize, tr: f64, tw: f64, st: Stats },
     Fail(String),
 }
@@ -136,17 +140,23 @@ fn reply(r: &mut Runner, tk: &Tok, k: &Marks, q: Req) {
         let _ = q.out.send(Ev::Fail(format!("the prompt has {} tokens; the context holds {}", p.len(), r.st.cap)));
         return;
     }
-    // an empty event asks whether anyone is still listening
-    let Some(kept) = r.prompt(&p, &keep, |_| q.out.send(Ev::Text(String::new())).is_ok()) else { return };
+    let (n, mut had) = (p.len(), None);
+    let go = |at| q.out.send(Ev::Read(n, *had.get_or_insert(at), at, t.elapsed().as_secs_f64())).is_ok();
+    let Some(kept) = r.prompt(&p, &keep, go) else { return };
     let tr = t.elapsed().as_secs_f64();
+    let _ = q.out.send(Ev::Read(n, kept, n, tr));
     let t = Instant::now();
     r.stats = Stats::default();
     let mut rng = Rng(q.seed);
     let mut next = vec![pick(r.logits(0), &q.sp, &mut rng)];
     let (mut wrote, mut why) = (0, "stop");
     // bytes of a character not whole yet; text that may be the start of a stop string; a call being written
-    let (mut part, mut held, mut call): (Vec<u8>, String, Option<String>) = (vec![], String::new(), None);
+    let (mut part, mut held, mut call): (Vec<u8>, String, Option<Live>) = (vec![], String::new(), None);
     let mut called = false;
+    let mut bits = vec![];
+    let tell = |bits: &mut Vec<Bit>| {
+        bits.drain(..).all(|b| q.out.send(match b { Bit::Name(n) => Ev::Call(n), Bit::Args(a) => Ev::Args(a) }).is_ok())
+    };
     let longest = q.stop.iter().map(|s| s.len()).max().unwrap_or(0);
     let mut v = vec![];
     'all: loop {
@@ -158,15 +168,16 @@ fn reply(r: &mut Runner, tk: &Tok, k: &Marks, q: Req) {
             let mut ok = true;
             if id == k.unthink {
                 thinking = false;
-            } else if id == k.call && !thinking {
+            } else if id == k.call && call.is_none() {
                 if !held.is_empty() {
                     let _ = q.out.send(Ev::Text(std::mem::take(&mut held)));
                 }
-                call = Some(String::new());
-            } else if let (true, Some(c)) = (id == k.uncall, &call) {
-                if let Some((n, a)) = chat::call(c, &q.tools) {
+                call = Some(Live::new(&q.tools));
+            } else if let (true, Some(c)) = (id == k.uncall, &mut call) {
+                if !c.name.is_empty() {
+                    c.end(&mut bits);
                     called = true;
-                    ok = q.out.send(Ev::Call(n, a)).is_ok();
+                    ok = tell(&mut bits);
                 }
                 call = None;
             } else {
@@ -180,7 +191,17 @@ fn reply(r: &mut Runner, tk: &Tok, k: &Marks, q: Req) {
                 let x = String::from_utf8_lossy(&part[..whole]).into_owned();
                 part.drain(..whole);
                 if let Some(c) = &mut call {
-                    c.push_str(&x);
+                    if !c.feed(&x, &mut bits) || (thinking && !c.name.is_empty() && !c.known()) {
+                        // no call after all: it is shown as it was written
+                        let x = if c.name.is_empty() { std::mem::take(&mut c.buf) } else { format!("<function={}>", c.name) };
+                        bits.clear();
+                        call = None;
+                        ok = q.out.send(if thinking { Ev::Think(x) } else { Ev::Text(x) }).is_ok();
+                    } else {
+                        // (a call ends the thinking; an empty event asks whether anyone is still listening)
+                        thinking &= c.name.is_empty();
+                        ok = if bits.is_empty() { q.out.send(Ev::Text(String::new())).is_ok() } else { tell(&mut bits) };
+                    }
                 } else if thinking {
                     ok = q.out.send(Ev::Think(x)).is_ok();
                 } else if longest == 0 {
@@ -217,6 +238,16 @@ fn reply(r: &mut Runner, tk: &Tok, k: &Marks, q: Req) {
     }
     if !held.is_empty() {
         let _ = q.out.send(Ev::Text(held));
+    }
+    if let Some(c) = call.as_mut().filter(|c| !c.name.is_empty()) {
+        // the reply ended inside a call: whole but for its marker, or cut off
+        if c.whole() && why == "stop" {
+            c.end(&mut bits);
+            called = true;
+            tell(&mut bits);
+        } else {
+            why = "length";
+        }
     }
     let tw = t.elapsed().as_secs_f64();
     if called && why == "stop" {
@@ -274,7 +305,19 @@ fn conn(mut w: TcpStream, tx: Sender<Req>, ctx: usize, most: usize) -> std::io::
         ("GET", "/") => send(&mut w, "200 OK", "text/html; charset=utf-8", include_bytes!("page.html")),
         ("GET", "/health") => send(&mut w, "200 OK", "application/json", b"{\"status\":\"ok\"}"),
         ("GET", "/v1/models") => {
-            let m = obj([("id", s(NAME)), ("object", s("model")), ("context_length", J::Num(ctx as f64))]);
+            // the same facts under the names different clients look for
+            let (n, list) = (J::Num(ctx as f64), |x: &[&str]| J::Arr(x.iter().map(|x| s(x)).collect()));
+            let m = obj([
+                ("id", s(NAME)),
+                ("object", s("model")),
+                ("owned_by", s("a16")),
+                ("context_length", n.clone()),
+                ("context_window", n.clone()),
+                ("meta", obj([("n_ctx", n)])),
+                ("input_modalities", list(if most > 0 { &["text", "image"] } else { &["text"] })),
+                ("supports_reasoning", J::Bool(true)),
+                ("reasoning_effort_levels", list(&["low", "high", "xhigh"])),
+            ]);
             let l = obj([("object", s("list")), ("data", J::Arr(vec![m]))]);
             send(&mut w, "200 OK", "application/json", l.text(false).as_bytes())
         }
@@ -360,11 +403,14 @@ fn chat_api(mut w: TcpStream, q: J, tx: Sender<Req>, most: usize) -> std::io::Re
             ("model".to_string(), s(NAME)),
         ]
     };
-    if q.get("stream").bool() == Some(true) { stream(w, rx, &head) } else { whole(w, rx, &head) }
+    let progress = q.get("return_progress").bool() == Some(true);
+    if q.get("stream").bool() == Some(true) { stream(w, rx, &head, progress) } else { whole(w, rx, &head) }
 }
 fn call_json(i: usize, n: String, a: String) -> J {
     let f = obj([("name", J::Str(n)), ("arguments", J::Str(a))]);
-    obj([("index", J::Num(i as f64)), ("id", s(&format!("call_{i}"))), ("type", s("function")), ("function", f)])
+    // an id of its own in the whole chat, not only in this reply
+    let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    obj([("index", J::Num(i as f64)), ("id", s(&format!("call_{t:x}_{i}"))), ("type", s("function")), ("function", f)])
 }
 fn usage(read: usize, kept: usize, wrote: usize, tr: f64, tw: f64, st: Stats) -> [(String, J); 2] {
     let n = |x: usize| J::Num(x as f64);
@@ -376,6 +422,9 @@ fn usage(read: usize, kept: usize, wrote: usize, tr: f64, tw: f64, st: Stats) ->
         ("prompt_tokens_details", obj([("cached_tokens", n(kept))])),
     ]);
     let t = obj([
+        ("cache_n", n(kept)),
+        ("prompt_n", n(read - kept)),
+        ("predicted_n", n(wrote)),
         ("prompt_ms", r(tr * 1e3)),
         ("prompt_per_second", r((read - kept) as f64 / tr)),
         ("predicted_ms", r(tw * 1e3)),
@@ -385,7 +434,7 @@ fn usage(read: usize, kept: usize, wrote: usize, tr: f64, tw: f64, st: Stats) ->
     ]);
     [("usage".to_string(), u), ("timings".to_string(), t)]
 }
-fn stream(mut w: TcpStream, rx: Receiver<Ev>, head: &dyn Fn(&str) -> Vec<(String, J)>) -> std::io::Result<()> {
+fn stream(mut w: TcpStream, rx: Receiver<Ev>, head: &dyn Fn(&str) -> Vec<(String, J)>, progress: bool) -> std::io::Result<()> {
     write!(w, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?;
     let chunk = |d: J, why: J, more: Vec<(String, J)>| {
         let mut o = head("chat.completion.chunk");
@@ -401,9 +450,22 @@ fn stream(mut w: TcpStream, rx: Receiver<Ev>, head: &dyn Fn(&str) -> Vec<(String
             Ev::Text(x) | Ev::Think(x) if x.is_empty() => ":\n\n".to_string(),
             Ev::Text(x) => chunk(obj([("content", J::Str(x))]), J::Null, vec![]),
             Ev::Think(x) => chunk(obj([("reasoning_content", J::Str(x))]), J::Null, vec![]),
-            Ev::Call(n, a) => {
+            Ev::Call(n) => {
                 calls += 1;
-                chunk(obj([("tool_calls", J::Arr(vec![call_json(calls - 1, n, a)]))]), J::Null, vec![])
+                chunk(obj([("tool_calls", J::Arr(vec![call_json(calls - 1, n, String::new())]))]), J::Null, vec![])
+            }
+            Ev::Args(a) => {
+                let c = obj([("index", J::Num(calls as f64 - 1.0)), ("function", obj([("arguments", J::Str(a))]))]);
+                chunk(obj([("tool_calls", J::Arr(vec![c]))]), J::Null, vec![])
+            }
+            Ev::Read(..) if !progress => ":\n\n".to_string(),
+            Ev::Read(total, cache, done, t) => {
+                let n = |x: usize| J::Num(x as f64);
+                let p = [("total", n(total)), ("cache", n(cache)), ("processed", n(done)), ("time_ms", J::Num((t * 1e3).round()))];
+                let mut o = head("chat.completion.chunk");
+                o.push(("choices".into(), J::Arr(vec![])));
+                o.push(("prompt_progress".into(), obj(p)));
+                format!("data: {}\n\n", J::Obj(o).text(false))
             }
             Ev::Done { why, read, kept, wrote, tr, tw, st } => {
                 chunk(obj([]), s(why), usage(read, kept, wrote, tr, tw, st).into()) + "data: [DONE]\n\n"
@@ -415,12 +477,14 @@ fn stream(mut w: TcpStream, rx: Receiver<Ev>, head: &dyn Fn(&str) -> Vec<(String
     Ok(())
 }
 fn whole(mut w: TcpStream, rx: Receiver<Ev>, head: &dyn Fn(&str) -> Vec<(String, J)>) -> std::io::Result<()> {
-    let (mut text, mut think, mut calls) = (String::new(), String::new(), vec![]);
+    let (mut text, mut think, mut calls) = (String::new(), String::new(), Vec::<(String, String)>::new());
     for e in rx {
         match e {
             Ev::Text(x) => text += &x,
             Ev::Think(x) => think += &x,
-            Ev::Call(n, a) => calls.push(call_json(calls.len(), n, a)),
+            Ev::Call(n) => calls.push((n, String::new())),
+            Ev::Args(a) => calls.last_mut().unwrap().1 += &a,
+            Ev::Read(..) => {}
             Ev::Fail(m) => return fail(&mut w, &m),
             Ev::Done { why, read, kept, wrote, tr, tw, st } => {
                 let mut m = vec![("role".to_string(), s("assistant")), ("content".to_string(), s(text.trim_start()))];
@@ -428,7 +492,7 @@ fn whole(mut w: TcpStream, rx: Receiver<Ev>, head: &dyn Fn(&str) -> Vec<(String,
                     m.push(("reasoning_content".into(), s(&think)));
                 }
                 if !calls.is_empty() {
-                    m.push(("tool_calls".into(), J::Arr(std::mem::take(&mut calls))));
+                    m.push(("tool_calls".into(), J::Arr(std::mem::take(&mut calls).into_iter().enumerate().map(|(i, (n, a))| call_json(i, n, a)).collect())));
                 }
                 let mut o = head("chat.completion");
                 let c = obj([("index", J::Num(0.0)), ("message", J::Obj(m)), ("finish_reason", s(why))]);

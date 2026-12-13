@@ -1,9 +1,13 @@
 //! Qwen4's chat format: the messages as tokens, and the calls a reply makes.
 use crate::json::{J, obj, s};
+use crate::model::PIC;
 use crate::tok::Tok;
 
 const TOOLS_HEAD: &str = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
 const TOOLS_TAIL: &str = "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>";
+
+/// What JoltDesk adds to the last message only: the note is gone from it in the next request.
+const NOTE: &str = "<bolt_permission_state>";
 
 pub struct Marks {
     pub start: u32,
@@ -119,6 +123,19 @@ pub fn prompt(
             keep.push(w.out.len());
         }
         w.m(k.start);
+        let mut add = |w: &mut W, x: &str| {
+            let Some(i) = x.rfind(NOTE) else {
+                w.s(x);
+                return;
+            };
+            let (a, b) = x.split_at(x[..i].trim_end_matches(['\n', '\r']).len());
+            w.s(a).flush();
+            // a few tokens early: the last ones may be cut differently once something else follows
+            let n = w.out.len();
+            let back = w.out[n.saturating_sub(4)..].iter().all(|&t| t < PIC);
+            keep.push(if back { n.saturating_sub(4) } else { n });
+            w.s(b);
+        };
         let mut say = |w: &mut W| match m.get("content") {
             J::Arr(a) => {
                 for p in a {
@@ -128,13 +145,11 @@ pub fn prompt(
                         w.out.extend(id..id + n as u32);
                         w.m(k.unsee);
                     } else {
-                        w.s(p.get("text").str().unwrap_or(""));
+                        add(w, p.get("text").str().unwrap_or(""));
                     }
                 }
             }
-            _ => {
-                w.s(&body(m));
-            }
+            _ => add(w, &body(m)),
         };
         match role {
             "assistant" => {
@@ -170,25 +185,157 @@ pub fn prompt(
     }
     w.m(k.start).s("assistant\n").flush();
     keep.push(w.out.len());
+    keep.sort();
     keep.dedup();
     (w.out, keep)
 }
-/// A call the model wrote (what stands between its markers), as the API has it: the name, and its arguments as JSON.
-pub fn call(x: &str, tools: &[J]) -> Option<(String, String)> {
-    let (_, r) = x.split_once("<function=")?;
-    let (name, mut r) = r.split_once('>')?;
-    let f = tools.iter().map(|t| if *t.get("function") != J::Null { t.get("function") } else { t });
-    let schema = f.clone().find(|f| f.get("name").str() == Some(name)).map(|f| f.get("parameters").get("properties"));
-    let mut a = vec![];
-    while let Some((_, p)) = r.split_once("<parameter=") {
-        let (n, p) = p.split_once('>')?;
-        let (v, rest) = p.split_once("</parameter>").unwrap_or((p, ""));
-        let v = v.strip_prefix('\n').unwrap_or(v);
-        let v = v.strip_suffix('\n').unwrap_or(v);
-        // a value is text unless the tool's schema says otherwise
-        let text = schema.map(|s| s.get(n).get("type")).is_some_and(|t| t.str() == Some("string"));
-        a.push((n.to_string(), if text { s(v) } else { J::parse(v).unwrap_or_else(|| s(v)) }));
-        r = rest;
+/// A piece of a call, as the API streams it.
+#[derive(Debug, PartialEq)]
+pub enum Bit {
+    Name(String),
+    /// the next part of the arguments' JSON text
+    Args(String),
+}
+enum At {
+    Head,
+    Between,
+    /// inside a text value; whether it has just begun
+    Text(bool),
+    Value,
+}
+/// A call being written: turns what stands between its markers into a name and JSON arguments as it comes, so that a
+/// client sees a long file while it is written.
+pub struct Live<'a> {
+    tools: &'a [J],
+    /// what is not passed on yet
+    pub buf: String,
+    pub name: String,
+    at: At,
+    args: usize,
+}
+const SHUT: &str = "</parameter>";
+fn inner(x: &str) -> String {
+    let q = s(x).text(false);
+    q[1..q.len() - 1].to_string()
+}
+impl<'a> Live<'a> {
+    pub fn new(tools: &'a [J]) -> Live<'a> {
+        Live { tools, buf: String::new(), name: String::new(), at: At::Head, args: 0 }
     }
-    Some((name.to_string(), J::Obj(a).text(false)))
+    fn tool(&self) -> Option<&'a J> {
+        let f = self.tools.iter().map(|t| if *t.get("function") != J::Null { t.get("function") } else { t });
+        f.clone().find(|f| f.get("name").str() == Some(&self.name))
+    }
+    pub fn known(&self) -> bool {
+        self.tool().is_some()
+    }
+    /// Whether nothing is missing but the closing marker.
+    pub fn whole(&self) -> bool {
+        matches!(self.at, At::Between)
+    }
+    /// Takes more text. False: this is no call (all of it is still in `buf`).
+    pub fn feed(&mut self, x: &str, out: &mut Vec<Bit>) -> bool {
+        self.buf += x;
+        loop {
+            match self.at {
+                At::Head => {
+                    let (t, tag) = (self.buf.trim_start(), "<function=");
+                    if !t.starts_with(tag) {
+                        return tag.starts_with(t);
+                    }
+                    let Some((n, rest)) = t[tag.len()..].split_once('>') else { return t.len() < 200 };
+                    (self.name, self.buf) = (n.to_string(), rest.to_string());
+                    self.at = At::Between;
+                    out.push(Bit::Name(self.name.clone()));
+                    out.push(Bit::Args("{".into()));
+                }
+                At::Between => {
+                    let Some((_, p)) = self.buf.split_once("<parameter=") else { return true };
+                    let Some((n, rest)) = p.split_once('>') else { return true };
+                    // a value is text unless the tool's schema says otherwise
+                    let ty = self.tool().map(|f| f.get("parameters").get("properties").get(n).get("type"));
+                    let text = ty.is_some_and(|t| t.str() == Some("string"));
+                    let comma = if self.args > 0 { "," } else { "" };
+                    out.push(Bit::Args(format!("{comma}{}:{}", s(n).text(false), if text { "\"" } else { "" })));
+                    self.buf = rest.to_string();
+                    self.args += 1;
+                    self.at = if text { At::Text(true) } else { At::Value };
+                }
+                At::Text(new) => {
+                    if new && !self.buf.is_empty() {
+                        if self.buf.starts_with('\n') {
+                            self.buf.remove(0);
+                        }
+                        self.at = At::Text(false);
+                    } else if let Some(i) = self.buf.find(SHUT) {
+                        self.shut(i, out);
+                    } else {
+                        // the end may be the start of the closing tag, or the line break before it
+                        let mut n = self.buf.len().saturating_sub(SHUT.len() + 1);
+                        while !self.buf.is_char_boundary(n) {
+                            n -= 1;
+                        }
+                        if n > 0 {
+                            out.push(Bit::Args(inner(&self.buf.drain(..n).collect::<String>())));
+                        }
+                        return true;
+                    }
+                }
+                At::Value => match self.buf.find(SHUT) {
+                    Some(i) => self.shut(i, out),
+                    None => return true,
+                },
+            }
+        }
+    }
+    /// The value ends at i.
+    fn shut(&mut self, i: usize, out: &mut Vec<Bit>) {
+        let v = &self.buf[..i];
+        let v = v.strip_suffix('\n').unwrap_or(v);
+        out.push(Bit::Args(if let At::Text(_) = self.at {
+            inner(v) + "\""
+        } else {
+            let v = self.buf[..i].strip_prefix('\n').unwrap_or(&self.buf[..i]);
+            let v = v.strip_suffix('\n').unwrap_or(v);
+            J::parse(v).unwrap_or_else(|| s(v)).text(false)
+        }));
+        self.buf.drain(..(i + SHUT.len()).min(self.buf.len()));
+        self.at = At::Between;
+    }
+    /// The closing marker has come.
+    pub fn end(&mut self, out: &mut Vec<Bit>) {
+        if !self.whole() {
+            self.shut(self.buf.len(), out);
+        }
+        out.push(Bit::Args("}".into()));
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn calls_in_pieces() {
+        let tools = J::parse(r#"[{"type":"function","function":{"name":"write","parameters":{"properties":{"path":{"type":"string"},
+            "content":{"type":"string"},"n":{"type":"integer"},"edits":{"type":"array"}}}}}]"#).unwrap();
+        let x = "\n<function=write>\n<parameter=path>\nC:\\a \"b\".html\n</parameter>\n<parameter=content>\n<p>é</p>\n\n  </param>\n\t😀 x\n\n</parameter>\n\
+            <parameter=n>\n42\n</parameter>\n<parameter=edits>\n[{\"a\": 1}]\n</parameter>\n<parameter=other>\nplain\n</parameter>\n</function>\n";
+        let want = r#"{"path":"C:\\a \"b\".html","content":"<p>é</p>\n\n  </param>\n\t😀 x\n","n":42,"edits":[{"a":1}],"other":"plain"}"#;
+        for step in 1..x.chars().count() {
+            let (mut l, mut out) = (Live::new(tools.arr()), vec![]);
+            for c in x.chars().collect::<Vec<_>>().chunks(step) {
+                assert!(l.feed(&c.iter().collect::<String>(), &mut out));
+            }
+            assert!(l.whole() && l.known());
+            l.end(&mut out);
+            let args: String = out.iter().filter_map(|b| if let Bit::Args(a) = b { Some(a.as_str()) } else { None }).collect();
+            assert_eq!((&out[0], args.as_str()), (&Bit::Name("write".into()), want));
+        }
+        let (mut l, mut out) = (Live::new(tools.arr()), vec![]);
+        assert!(!l.feed("\nnot a call", &mut out) && out.is_empty() && l.buf == "\nnot a call");
+        // no parameters, and a value that never closed
+        let (mut l, mut out) = (Live::new(&[]), vec![]);
+        l.feed("<function=now>", &mut out);
+        l.end(&mut out);
+        assert_eq!(out, [Bit::Name("now".into()), Bit::Args("{".into()), Bit::Args("}".into())]);
+    }
 }

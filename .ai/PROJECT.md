@@ -114,6 +114,10 @@ Fixed, not to be repeated:
 - *The draft block after a follow-up*: `write` must save the last token's streams (`tail`), or the next draft starts from old
   ones.
 
+- *Calls sent only once whole*: a client saw nothing for minutes while a file was written, and one that left was not noticed.
+  `chat::Live` turns the model's call format into JSON pieces as it comes; text values stream, others wait for their end.
+- *JoltDesk's note* (`<bolt_permission_state>`) is in the last message only, so the next request differs there. `chat::prompt` keeps a
+  state 4 tokens before it. A new thinking level changes the prompt's first line, so the chat is read again.
 - *Progressive JPEGs with reduced colour came out garbled*: the decoder taken from ToRc walked single-component scans in
   interleaved order. `tests/pictures/prog.jpg` guards it.
 - *The tower's heads are 72 wide*, not 64 (1152 / 16). The numpy version (`scripts/vision-check.py`) showed it.

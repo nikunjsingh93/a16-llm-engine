@@ -4,17 +4,20 @@
 #   TORC, TORC_MODEL   a built ToRc checkout, and the same weights converted to .torc (it also has the benchmark client)
 #   LLAMA              the folder with llama-server.exe; LLAMA_ARGS its settings (the default is what was fastest here)
 #   MMPROJ             the vision file; ROUNDS, SIZES
+#   QUICK=1            about a quarter of an hour: one round, two prompt sizes run once, five chat prompts, four pictures
 . "$(dirname "$0")/common.sh"
 : "${TORC:?set TORC to a ToRc checkout: its benchmark client is used for all}"
 MMPROJ=${MMPROJ:-$(ls "$(dirname "$A16_MODEL")"/mmproj* | head -1)}
+RUNS=2; [ -n "$QUICK" ] && { export QUICK; RUNS=1; ROUNDS=${ROUNDS:-1}; SIZES=${SIZES:-1k,4k}; }
 SIZES=${SIZES:-alice,1k,4k,8k,16k}
 one() { # name port command...
   n=$1; port=$2; shift 2
   "$@" > "$WORK/$n.log" 2>&1 & p=$!
   until curl -s -m 2 http://127.0.0.1:$port/v1/models | grep -q '"id"'; do kill -0 $p 2>/dev/null || { echo "$n did not start"; return; }; sleep 1; done
   sleep 25; echo "== $n $(date +%T)"
-  node "$TORC/tools/bench/torc-bench.js" $port --sizes $SIZES --runs 2 --hwscan none --out "$WORK/ab.csv" 2>&1 | grep read
-  PORT=$port python "$ROOT/scripts/writing.py" new; PORT=$port python "$ROOT/scripts/writing.py"
+  node "$TORC/tools/bench/torc-bench.js" $port --sizes $SIZES --runs $RUNS --hwscan none --out "$WORK/ab.csv" 2>&1 | grep read
+  [ -z "$QUICK" ] && PORT=$port python "$ROOT/scripts/writing.py" new
+  PORT=$port python "$ROOT/scripts/writing.py" ${QUICK:+quick}
   PORT=$port python "$ROOT/scripts/pictures.py" | cut -c1-110
   kill $p; wait $p 2>/dev/null; sleep 20
 }
