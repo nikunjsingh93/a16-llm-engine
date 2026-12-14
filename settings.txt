@@ -1,8 +1,11 @@
 # Settings of the A16 engine. Change a number, save, close the engine's window and start it again.
 # A line that starts with # is a comment.
 
-# The longest chat, in tokens: 32k, 64k, 128k or any number from 2048 to 262144 (256k).
-# A longer one needs more memory once a chat fills it: about 24 GB at 32k, 30 GB at 128k. Above 128k is not tested.
+# The longest chat, in tokens: 32k, 64k, 128k, 192k, 256k or any number from 2048 to 262144 (256k).
+# A longer one needs more memory, but only as a chat fills it: about 24 GB at 32k and 30 GB at 128k; estimated, not
+# measured: 32 GB at 192k and 34 GB at 256k. To use one of the two largest, put it in place of 128k:
+#   ctx = 192k
+#   ctx = 256k
 ctx = 128k
 
 # The address: http://127.0.0.1:<port>

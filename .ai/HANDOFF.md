@@ -12,6 +12,8 @@ engines have been compared in two short rounds.
 
 ## Recently Completed
 
+- Branch `long-chats`: choosing attention's pools no longer slows long chats (reading +6 to 10%, writing +15 to 20% at 100k tokens, the
+  same bits). Figures in FINDINGS. `settings.txt` names 192k and 256k; the default stays 128k.
 - A trial of the NPU for reading, on branch `npu`: works, 4 to 7% faster, left out of `main`. Figures and pitfalls are in FINDINGS.
 - `follow=1`: the server ends with its window, however that ends. Tested by closing the window and by killing its cmd.
 - `settings.txt` for the context length, port, pictures and drafts.
@@ -36,6 +38,14 @@ None. Branch `npu` is finished as a trial and not meant to be merged as it is.
 
 No known bugs. Not tested: battery power, other Qwen4-35B-A3B files, many clients at once. Accuracy on text is slightly below
 ToRc's (KL 0.096 against 0.079 on short text, 0.086 against 0.064 past position 3,000).
+
+## Verification, long chats (2026-12-13)
+
+- `cargo test --release`: 7 pass, with a new one (`pools_picked`) that compares the fast choice with a full sort.
+- `accuracy.sh` on the final build: KL 0.096 and 0.086, the same bits for 1, 3 and 4 a pass, one hash for all draft settings.
+- Old and new in turn at 100k tokens of code: the same logits and ids.
+- Servers with `ctx` 192k, 256k and 128k from a settings file: `scripts/bigchat.py` with 30,000 characters right on all three, `api.py`
+  run on the first two. No context past 128k was filled.
 
 ## Verification, NPU trial and `follow=1` (2026-12-13)
 
@@ -93,8 +103,8 @@ Earlier in the same session, with the same engine code:
 2. If better numbers are wanted: `scripts/compare.sh` without QUICK (over an hour, AC power, nothing else running). ToRc needs the
    model converted first (`torc convert-gguf`, about a minute, 36 GB).
 3. Check llama.cpp's replies on the GPU before quoting its speed there as usable.
-4. Measure where the time goes in chats of 50,000 to 100,000 tokens: most tuning used prompts up to about 8,000. Then try the speed
-   ideas at the end of `docs/FINDINGS.md`, one at a time, with `accuracy.sh` after each.
+4. Fill a 192k or 256k context if the owner wants it: `scripts/bigchat.py <text> <characters>` reports the least free memory.
+   Then the speed ideas at the end of `docs/FINDINGS.md`, one at a time, with `accuracy.sh` after each.
 5. Later, as the owner wishes: a version for the Galaxy S26 Ultra. Memory is the main obstacle (24 GB here), and the kernels
    would have to be written for its NPU. Treat it as a separate engine that shares the design and the tests.
 

@@ -45,7 +45,8 @@ layer has 256 experts, 8 used a token, and a shared one. An n-gram table lookup 
 turned into int8 (Q8_0 in the tested file). Other types stop with a panic.
 
 **Sparse attention**: positions are grouped in pools of 4. A token attends to its 512 best pools and the 0 to 3 positions after
-the last whole pool. Up to 2,048 tokens that is everything, so **this path differs only past 2,048 tokens**.
+the last whole pool. Up to 2,048 tokens that is everything, so **this path differs only past 2,048 tokens**. Pools are scored in
+8 bits first (`rough_scores`); `pick` scores exactly those that may be among the best, so the choice is the f32 one.
 
 **Threads**: 18, pinned. `pool.run` starts one function on all threads for a whole forward pass; inside it they meet at
 spinning barriers and take items from a shared counter (`each`). Threads 0 to 2 own the three clusters' SME units. Idle

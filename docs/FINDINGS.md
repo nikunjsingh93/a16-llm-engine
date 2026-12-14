@@ -50,6 +50,31 @@ The context's size costs memory, not speed (the first row ran first, with other 
 three notes were right; the part of the reply that was kept ends before the fourth;
 a follow-up reused 125,237 of 125,259 tokens and began after 0.2 s. Memory: 24 GB at 32k, 30 GB with the 128k context full.
 
+## Choosing pools in long chats
+
+Each token of an attention layer scores every pool of 4 positions before it (25,000 at 100k tokens) and takes the best 512. One
+thread went over all their keys for one token: 12.8 MB a layer at 100k. It was the only step whose time grew much with the chat.
+Now tokens go over the keys together (8 at a time when reading; when writing, threads share the pools), first with 8-bit keys
+(SMMLA, 1.3 ns a pool against 12 in f32). `pick` passes over the pools that are surely too low, by a margin of over 6 standard
+deviations of the rounding error, and scores the others exactly. Attention also asks for the scattered keys and values ahead.
+
+100,000 tokens of code, 400 written; the new build, the old, the new again:
+
+| | old | new |
+|---|---|---|
+| reading, tokens a second | 484 | 534, 511 |
+| writing | 45.7 | 52.7, 55.0 |
+| choosing pools, reading, us a token | 240 | 82, 85 |
+| choosing pools, writing, us a pass | 5,846 | 2,010, 2,038 |
+| attention itself, writing, us a pass | 3,607 | 2,208, 2,119 |
+
+At 8,000 tokens reading is the same. The last logits and the 400 ids written are the same as the old build's. Sharing the keys without
+the 8-bit look gave only 197 us for reading: by then it was the arithmetic, not the memory.
+
+Contexts of 192k and 256k: set through `settings.txt`, ordinary chats (10,000 tokens with five notes, follow-ups, a picture, a tool
+call) were right, with 10.5 to 11.3 GB of 48 free at the least. Neither was filled, at the owner's wish. By the buffers' sizes
+(about 30 KB a token) a full one takes about 2 GB (192k) or 4 GB (256k) more than a full 128k.
+
 ## Pictures
 
 - The tower is 1.9 T products for a 1024 x 768 picture. In f32 the three SME units and NEON together did about 1.4 T a second. The

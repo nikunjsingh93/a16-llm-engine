@@ -66,6 +66,11 @@ pub struct State {
     v: P<u16>,
     ir: P<f32>,
     ip: P<f32>,
+    /// the pools' keys in 8 bits, room for how many, and their rough scores in a pass of few tokens
+    ip8: P<i8>,
+    ipr: P<Rough>,
+    pools: usize,
+    look: P<f32>,
     ng: P<f32>,
     /// DeltaNet's inputs in the last revertible pass, to replay a shorter one
     log: P<f32>,
@@ -80,6 +85,7 @@ pub struct Saved {
 impl State {
     pub fn new(cap: usize) -> State {
         let cap = cap.div_ceil(64) * 64;
+        let pools = cap / POOL + 2;
         State {
             pics: vec![],
             spans: vec![],
@@ -93,6 +99,10 @@ impl State {
             v: P::new(NA * 2 * cap * HD),
             ir: P::new(NA * cap * 128),
             ip: P::new(NA * (cap / POOL + 1) * 128),
+            ip8: P::new(NA * pools * 128),
+            ipr: P::new(NA * pools),
+            pools,
+            look: P::new(SMALL * pools),
             ng: P::new(RING * D4),
             log: P::new(30 * SMALL * (D4 + 64)),
             spec: false,
@@ -271,6 +281,9 @@ pub struct Buf {
     aw: P<f32>,
     ap: P<u32>,
     np: P<u32>,
+    /// the index queries in 8 bits
+    iq8: P<i8>,
+    iqr: P<Rough>,
     route: P<(u32, f32)>,
     sg: P<f32>,
     jobs: P<Vec<Job>>,
@@ -314,6 +327,8 @@ impl Buf {
             aw: P::new(SMALL * 2 * (HD * 8 + (TOP + 1) * POOL * 8)),
             ap: P::new(SMALL * (TOP + 1) * POOL),
             np: P::new(SMALL),
+            iq8: P::new(n * 512),
+            iqr: P::new(n),
             route: P::new(n * NU),
             sg: P::new(n),
             jobs,
@@ -358,6 +373,7 @@ impl Lap<'_> {
 }
 
 thread_local! { static SCR: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) }; }
+thread_local! { static BEST: std::cell::RefCell<Best<TOP>> = std::cell::RefCell::new(Best::new()); }
 /// This thread's scratch space (64-byte aligned).
 pub fn scratch<R>(bytes: usize, f: impl FnOnce(*mut u8) -> R) -> R {
     SCR.with(|s| {
@@ -750,6 +766,8 @@ fn attn(
             }
             rms(ip.at(pl * 128), s.as_ptr(), a.ikn.as_ptr(), 128);
             rope(ip.at(pl * 128), &cs(pl * POOL));
+            let o = st.ip8.at(ai * st.pools * 128);
+            *st.ipr.at(ai * st.pools + pl) = rough(ip.at(pl * 128), 128, |c, x| *o.add(paired(pl, c)) = x);
         }
     });
     if fill {
@@ -757,39 +775,79 @@ fn attn(
     }
     lp.lap(13);
     // each token picks its 512 best pools
-    th.each(n, |t| unsafe {
-        let np = (pos0 + t + 1) / POOL;
-        let sel = b.sel.sl(t * TOP, TOP);
-        *b.nsel.at(t) = np.min(TOP) as u32;
-        if np <= TOP {
-            for (i, s) in sel[..np].iter_mut().enumerate() {
-                *s = i as u32;
-            }
-            return;
-        }
-        let q = b.big.at(t * BIG_A + 9344);
+    let np = |t: usize| (pos0 + t + 1) / POOL;
+    let iq = |t: usize| b.big.at(t * BIG_A + 9344);
+    let turn = |t: usize| unsafe {
         let r = cs(pos0 + t);
         for h in 0..4 {
-            rms(q.add(h * 128), q.add(h * 128), a.iqn.as_ptr(), 128);
-            rope(q.add(h * 128), &r);
+            rms(iq(t).add(h * 128), iq(t).add(h * 128), a.iqn.as_ptr(), 128);
+            rope(iq(t).add(h * 128), &r);
         }
-        scratch(np * 8, |s| {
-            let s = std::slice::from_raw_parts_mut(s as *mut u64, np);
-            for (i, s) in s.iter_mut().enumerate() {
-                let mut f = 0f32;
-                for h in 0..4 {
-                    f += dot(q.add(h * 128), ip.at(i * 128), 128).max(0.0);
-                }
-                // the larger score first, then the earlier pool: scores are never negative, so their bits sort
-                *s = ((!f.to_bits()) as u64) << 32 | i as u64;
+        *b.iqr.at(t) = rough(iq(t), 512, |i, x| *b.iq8.at(t * 512 + paired(i / 128, i % 128)) = x);
+    };
+    let picked = |t: usize, k: &[u64]| unsafe {
+        let sel = b.sel.sl(t * TOP, TOP);
+        for (o, k) in sel.iter_mut().zip(k) {
+            *o = *k as u32;
+        }
+        sel.sort_unstable();
+    };
+    th.each(n, |t| unsafe {
+        *b.nsel.at(t) = np(t).min(TOP) as u32;
+        if np(t) <= TOP {
+            for (i, s) in b.sel.sl(t * TOP, np(t)).iter_mut().enumerate() {
+                *s = i as u32;
             }
-            s.select_nth_unstable(TOP - 1);
-            for (o, s) in sel.iter_mut().zip(s.iter()) {
-                *o = *s as u32;
-            }
-            sel.sort_unstable();
-        });
+        } else {
+            turn(t);
+        }
     });
+    let most = np(n - 1);
+    if most > TOP {
+        // The pools' keys outgrow the caches in a long chat. So tokens go over them together, a few pools at a time, and
+        // first in 8 bits; `pick` then scores exactly those that may be among the best.
+        let (i8s, ir) = (P(st.ip8.at(ai * st.pools * 128)), unsafe { st.ipr.sl(ai * st.pools, most) as &[Rough] });
+        const TILE: usize = 64;
+        let look = |t: usize, p: usize, o: *mut f32| unsafe {
+            if p < np(t) {
+                rough_scores(b.iq8.at(t * 512), (*b.iqr.at(t)).s, i8s.at(p * 128), &ir[p..np(t).min(p + TILE)], o.add(p));
+            }
+        };
+        let choose = |t: usize, f: *mut f32| {
+            BEST.with_borrow_mut(|best| unsafe {
+                pick(best, iq(t), *b.iqr.at(t), ip.0, &ir[..np(t)], std::slice::from_raw_parts(f, np(t)));
+                picked(t, &best.k);
+            })
+        };
+        if n > SMALL {
+            const G: usize = 8;
+            th.each(n.div_ceil(G), |g| {
+                let t0 = (g * G..n).find(|&t| np(t) > TOP).unwrap_or(n);
+                let ts = t0..(g * G + G).min(n);
+                scratch(G * most * 4, |s| {
+                    let f = |t: usize| (s as *mut f32).wrapping_add(t % G * most);
+                    for p in (0..most).step_by(TILE) {
+                        ts.clone().for_each(|t| look(t, p, f(t)));
+                    }
+                    ts.for_each(|t| choose(t, f(t)));
+                })
+            });
+        } else {
+            // few tokens: the first look in parts
+            const PART: usize = 16 * TILE;
+            let f = |t: usize| st.look.at(t * st.pools);
+            th.each(most.div_ceil(PART), |i| {
+                for p in (i * PART..(i * PART + PART).min(most)).step_by(TILE) {
+                    (0..n).filter(|&t| np(t) > TOP).for_each(|t| look(t, p, f(t)));
+                }
+            });
+            th.each(n, |t| {
+                if np(t) > TOP {
+                    choose(t, f(t));
+                }
+            });
+        }
+    }
     lp.lap(14);
     // the positions a token attends to: its pools', then those after the last whole pool
     const PM: usize = TOP * POOL + POOL;

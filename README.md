@@ -90,7 +90,7 @@ may be written as `128k`; a wrong line is named and nothing starts. Options can 
 | Option | Default | |
 |---|---|---|
 | `port=` | 8190 | |
-| `ctx=` | 128k in settings.txt, else 32768 | the longest chat, in tokens, up to 262144 (tested up to 131072) |
+| `ctx=` | 128k in settings.txt, else 32768 | the longest chat, in tokens, up to 262144 (filled only up to 131072 in tests) |
 | `drafts=` | 3 | the most tokens guessed ahead when writing; 0 turns drafting off |
 | `mmproj=` | the `mmproj*` file beside the model | the vision file; `off` for none |
 | `most=` | 1024 | the most tokens a picture may take (64 to 4096); larger pictures are scaled down |
