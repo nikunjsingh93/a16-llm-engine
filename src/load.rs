@@ -115,7 +115,7 @@ pub struct Model {
 fn each_par(n: usize, f: impl Fn(usize) + Sync) {
     let i = AtomicUsize::new(0);
     std::thread::scope(|s| {
-        for _ in 0..18.min(n) {
+        for _ in 0..crate::pool::ALL.min(n) {
             s.spawn(|| {
                 loop {
                     let k = i.fetch_add(1, Relaxed);
@@ -153,6 +153,7 @@ fn dense(g: &Gguf, names: &[String]) -> W8 {
                 unsafe { w.set_row(r0 + r, &o) };
             }
         });
+        g.done(t);
         r0 += t.rows;
     }
     w
@@ -204,6 +205,7 @@ fn experts(g: &Gguf, l: usize) -> Ex {
                     unsafe { w.set_panel(e, i * rows + p * 16, &q, &st, &of) };
                 }
             });
+            g.done(t);
         }
         w
     };
@@ -307,6 +309,10 @@ impl Model {
                 g.maps[i] = None;
             }
         }
+        #[cfg(target_os = "linux")]
+        g.maps[ng.part].as_ref().unwrap().scattered();
+        // (on Linux this only slows the first prompt: 32 GB have no room for the table, and its rows come fast enough)
+        #[cfg(windows)]
         if std::env::var("A16_WARM").as_deref() != Ok("0") {
             let (p, at, n) = (g.paths[ng.part].clone(), ng.at, t.rows * 88);
             std::thread::spawn(move || sys::warm(&p, at, n));

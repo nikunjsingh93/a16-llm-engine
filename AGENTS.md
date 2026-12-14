@@ -21,8 +21,9 @@ Before making changes:
 
 ## Rules of this project
 
-- The target is one model on one machine. Don't add support for others unless asked.
-- No dependencies: the crate uses only Rust's standard library and Windows' own functions.
+- The target is one model on two machines: the Zenbook A16, and (asked for on 2026-12-13) a Ryzen 5 6600H server on Linux. Don't
+  add support for others unless asked. A change for one must leave the other's results the same, bit for bit.
+- No dependencies: the crate uses only Rust's standard library and the system's own functions (Windows', or Linux's C library).
 - After any change to the forward pass, the kernels, the threads or drafting, run `bash scripts/accuracy.sh`. Its 1, 3 and 4
   tokens a pass must give the same bits, and replies must be the same with and without drafts. Compare its KL with the numbers
   in `.ai/PROJECT.md`; differences of 0.01 to 0.02 are noise.

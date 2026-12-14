@@ -10,8 +10,17 @@ Agent: Claude Code (Opus 5.5)
 The engine, server and chat page work, with pictures, a tested 128k context, and streamed tool calls for agents' apps. The three
 engines have been compared in two short rounds.
 
+On branch `wvx` the same engine also runs on an x86-64 Linux server, behind a launcher, and is in daily use there. The branch is pushed, not
+merged into `main`.
+
 ## Recently Completed
 
+- The launcher (`src/gate.rs`, `a16 gate`): loads the model on demand, ends the engine when idle, API keys for other machines. On the owner's
+  server it runs at boot as the user service `a16` on port 8090, in place of a llama.cpp one (`llama-switcher`, disabled, its files kept).
+  Its settings there are in a file of their own outside the repository (64k context, 600 s).
+- A client that leaves without having asked for a stream is noticed now (`serve::gone`).
+- Branch `wvx` (not merged): the x86-64 Linux version, for a Ryzen 5 6600H server. About twice llama.cpp's speed there. See README,
+  FINDINGS ("The x86 version") and PROJECT.
 - Branch `long-chats`: choosing attention's pools no longer slows long chats (reading +6 to 10%, writing +15 to 20% at 100k tokens, the
   same bits). Figures in FINDINGS. `settings.txt` names 192k and 256k; the default stays 128k.
 - A trial of the NPU for reading, on branch `npu`: works, 4 to 7% faster, left out of `main`. Figures and pitfalls are in FINDINGS.
@@ -26,6 +35,11 @@ engines have been compared in two short rounds.
 
 ## Files Changed
 
+For the Linux version. New: `src/arm/*` (the old kernels, moved), `src/x86/*`, `src/linux.rs`, `src/gate.rs`, `start.sh`, `settings-linux.txt`. Changed:
+`src/kern.rs`, `attn.rs`, `delta.rs`, `vision.rs` (shared parts only), `model.rs` (its NEON loops are kernels now; `expert_batch` for x86), `pool.rs`,
+`run.rs`, `load.rs`, `gguf.rs` (`done`), `main.rs` (`kern` for x86), `serve.rs`, `sys.rs`, `scripts/common.sh`.
+
+Before that:
 New: `src/vision.rs`, `src/image.rs`, `scripts/pictures.py`, `scripts/vision-check.py`, `tests/pictures`. Changed: `src/model.rs`
 (`look`, `place`, `embed`, the n-gram ids), `src/run.rs` (`see`), `src/chat.rs`, `src/serve.rs`, `src/page.html`, `src/main.rs`
 (`see`, `mmproj=`), `src/gguf.rs` (f16, 4-dimensional tensors), `scripts/compare.sh`, `scripts/writing.py`.
@@ -38,6 +52,24 @@ None. Branch `npu` is finished as a trial and not meant to be merged as it is.
 
 No known bugs. Not tested: battery power, other Qwen4-35B-A3B files, many clients at once. Accuracy on text is slightly below
 ToRc's (KL 0.096 against 0.079 on short text, 0.086 against 0.064 past position 3,000).
+
+## Verification, Linux version (2026-12-13)
+
+On the server:
+- `cargo test --release`: 10 pass, three of them new (products against plain sums, rounding, DeltaNet blocks).
+- `accuracy.sh`: KL 0.089 and 0.089, top-1 520 and 518 of 600, the same bits for 1, 3 and 4 a pass, one hash for drafts 0, 1 and 3.
+- `api.py`, `longchat.py`, `pictures.py` with `QUICK=1`, `agent.py` through an SSH tunnel: all right. With `block` 1024 the next client waited
+  45 s after one left while reading; with 256, and `serve::gone` for replies that are not streamed, 4 s.
+- The launcher: keys (none, wrong, right), two requests at once, loading by request and by hand, unloading by hand and when idle, the engine
+  killed from outside. A 16k prompt through the service: right speed. Not tested: a chat
+  that fills the 64k context, and the full 10 minutes until it unloads (20 s were).
+- The tower against the Zenbook's on one picture: 0.14% apart. `a16 pool`: 6.7 million jobs right. 8K prompt: peak 77 °C.
+
+On the Zenbook, new build against the one before: the same bits (logits of 600 tokens, a 4k prompt and 200 tokens written, one picture), speed within
+2 to 3%. `cargo test --release`: 7 pass. `api.py` through the launcher: right.
+Not run again there: the long text of `accuracy.sh`, the other server scripts.
+
+Not tested on the server: a reboot (the service is enabled), its chat page in a browser, hours of use.
 
 ## Verification, long chats (2026-12-13)
 
@@ -98,6 +130,9 @@ Earlier in the same session, with the same engine code:
 
 ## Next Steps
 
+0. Merge `wvx` into `main` if the owner wants it: the Zenbook's results are the same bits (see the verification below its name). Then, on the
+   server: a reboot, a chat that fills 64k (watch the free memory: 4.3 GB with the model loaded), and experts at the memory's speed
+   (FINDINGS, ideas).
 1. Other quantizations only if the owner wants them. Unsloth's UD-Q4_K_M (the original weights, 35.2 GB, 4.99 bits a weight against
    5.47 here) needs IQ4_NL for the n-gram table, IQ4_XS experts, and Q5_K and BF16 dense tensors.
 2. If better numbers are wanted: `scripts/compare.sh` without QUICK (over an hour, AC power, nothing else running). ToRc needs the

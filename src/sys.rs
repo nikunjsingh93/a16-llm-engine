@@ -54,6 +54,8 @@ pub fn pin(core: usize) {
         SetThreadPriority(GetCurrentThread(), 1);
     }
 }
+/// For the threads that only help (Windows places them well by itself).
+pub fn aside() {}
 pub struct Map { pub p: *const u8, pub n: usize }
 unsafe impl Send for Map {}
 unsafe impl Sync for Map {}

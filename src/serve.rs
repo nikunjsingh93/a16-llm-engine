@@ -105,6 +105,7 @@ pub fn serve(md: &'static Model, tk: &Tok, c: Conf, ctx: usize, port: u16, tower
         std::process::exit(1)
     });
     std::thread::spawn(move || {
+        crate::sys::aside();
         for s in l.incoming().flatten() {
             let tx = tx.clone();
             std::thread::spawn(move || {
@@ -272,6 +273,31 @@ fn fail(w: &mut TcpStream, m: &str) -> std::io::Result<()> {
     let e = obj([("error", obj([("message", s(m)), ("type", s("invalid_request_error"))]))]);
     send(w, "400 Bad Request", "application/json", e.text(false).as_bytes())
 }
+/// What /v1/models says.
+pub fn models(ctx: usize, most: usize) -> String {
+    // the same facts under the names different clients look for
+    let (n, list) = (J::Num(ctx as f64), |x: &[&str]| J::Arr(x.iter().map(|x| s(x)).collect()));
+    let m = obj([
+        ("id", s(NAME)),
+        ("object", s("model")),
+        ("owned_by", s("a16")),
+        ("context_length", n.clone()),
+        ("context_window", n.clone()),
+        ("meta", obj([("n_ctx", n)])),
+        ("input_modalities", list(if most > 0 { &["text", "image"] } else { &["text"] })),
+        ("supports_reasoning", J::Bool(true)),
+        ("reasoning_effort_levels", list(&["low", "high", "xhigh"])),
+    ]);
+    let l = obj([("object", s("list")), ("data", J::Arr(vec![m]))]);
+    l.text(false)
+}
+/// Whether the client hung up. (A reply that is not streamed writes nothing until its end, so nothing else would tell.)
+fn gone(w: &TcpStream) -> bool {
+    let _ = w.set_nonblocking(true);
+    let g = matches!(w.peek(&mut [0]), Ok(0)) || w.take_error().is_ok_and(|e| e.is_some());
+    let _ = w.set_nonblocking(false);
+    g
+}
 fn conn(mut w: TcpStream, tx: Sender<Req>, ctx: usize, most: usize) -> std::io::Result<()> {
     w.set_nodelay(true)?;
     let mut r = BufReader::new(w.try_clone()?);
@@ -305,21 +331,7 @@ fn conn(mut w: TcpStream, tx: Sender<Req>, ctx: usize, most: usize) -> std::io::
         ("GET", "/") => send(&mut w, "200 OK", "text/html; charset=utf-8", include_bytes!("page.html")),
         ("GET", "/health") => send(&mut w, "200 OK", "application/json", b"{\"status\":\"ok\"}"),
         ("GET", "/v1/models") => {
-            // the same facts under the names different clients look for
-            let (n, list) = (J::Num(ctx as f64), |x: &[&str]| J::Arr(x.iter().map(|x| s(x)).collect()));
-            let m = obj([
-                ("id", s(NAME)),
-                ("object", s("model")),
-                ("owned_by", s("a16")),
-                ("context_length", n.clone()),
-                ("context_window", n.clone()),
-                ("meta", obj([("n_ctx", n)])),
-                ("input_modalities", list(if most > 0 { &["text", "image"] } else { &["text"] })),
-                ("supports_reasoning", J::Bool(true)),
-                ("reasoning_effort_levels", list(&["low", "high", "xhigh"])),
-            ]);
-            let l = obj([("object", s("list")), ("data", J::Arr(vec![m]))]);
-            send(&mut w, "200 OK", "application/json", l.text(false).as_bytes())
+            send(&mut w, "200 OK", "application/json", models(ctx, most).as_bytes())
         }
         ("POST", "/v1/chat/completions") => {
             if len > 64 << 20 || !json {
@@ -479,6 +491,9 @@ fn stream(mut w: TcpStream, rx: Receiver<Ev>, head: &dyn Fn(&str) -> Vec<(String
 fn whole(mut w: TcpStream, rx: Receiver<Ev>, head: &dyn Fn(&str) -> Vec<(String, J)>) -> std::io::Result<()> {
     let (mut text, mut think, mut calls) = (String::new(), String::new(), Vec::<(String, String)>::new());
     for e in rx {
+        if gone(&w) {
+            return Ok(());
+        }
         match e {
             Ev::Text(x) => text += &x,
             Ev::Think(x) => think += &x,

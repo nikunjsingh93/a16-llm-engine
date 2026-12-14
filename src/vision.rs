@@ -6,13 +6,19 @@
 //! clusters' matrix units: weights by patches, and in the attention queries by keys and scores by values.
 use crate::gguf::Gguf;
 use crate::image::Pixmap;
-use crate::kern::exp4;
+use crate::kern::to_f16;
 use crate::load::P;
 use crate::model::scratch;
 use crate::pool::{Pool, Th};
-use std::arch::aarch64::*;
-use std::arch::asm;
 use std::path::Path;
+
+#[cfg(target_arch = "aarch64")]
+#[path = "arm/vision.rs"]
+mod arch;
+#[cfg(target_arch = "x86_64")]
+#[path = "x86/vision.rs"]
+mod arch;
+use arch::*;
 
 /// channels, heads' width, heads, blocks, feed-forward width, patch side, merged channels, rows' width
 const N: usize = 1152;
@@ -75,70 +81,11 @@ pub fn fit(w: usize, h: usize, most: usize) -> (usize, usize) {
     (a.max(1) * CELL, b.max(1) * CELL)
 }
 
-/// y[t][r] = the sum over c of a's row r by b's row t, for 32 r and 32 t. a and b are 32 rows of f16 as `pack` leaves
-/// them, `pairs` pairs of columns long; y's rows are `stride` apart.
-unsafe fn tile(a: *const u32, b: *const u32, pairs: usize, y: *mut f32, stride: usize) {
-    unsafe {
-        asm!(".arch_extension sme", "smstart", "ptrue p0.b", "zero {{za}}",
-            "2:", "ld1h z0.h, p0/z, [{a}]", "ld1h z1.h, p0/z, [{a}, #1, mul vl]",
-            "ld1h z2.h, p0/z, [{b}]", "ld1h z3.h, p0/z, [{b}, #1, mul vl]",
-            "fmopa za0.s, p0/m, p0/m, z2.h, z0.h", "fmopa za1.s, p0/m, p0/m, z2.h, z1.h",
-            "fmopa za2.s, p0/m, p0/m, z3.h, z0.h", "fmopa za3.s, p0/m, p0/m, z3.h, z1.h",
-            "add {a}, {a}, #128", "add {b}, {b}, #128", "subs {k}, {k}, #1", "b.ne 2b",
-            "mov w12, #0",
-            "3:", "st1w {{za0h.s[w12, 0]}}, p0, [{y0}]", "st1w {{za1h.s[w12, 0]}}, p0, [{y0}, {q}, lsl #2]",
-            "st1w {{za2h.s[w12, 0]}}, p0, [{y1}]", "st1w {{za3h.s[w12, 0]}}, p0, [{y1}, {q}, lsl #2]",
-            "add {y0}, {y0}, {st}", "add {y1}, {y1}, {st}", "add x12, x12, #1", "cmp x12, #16", "b.lt 3b",
-            "smstop",
-            a = inout(reg) a => _, b = inout(reg) b => _, k = inout(reg) pairs => _,
-            y0 = inout(reg) y => _, y1 = inout(reg) y.add(16 * stride) => _, st = in(reg) stride * 4, q = in(reg) 16usize,
-            out("x12") _, out("v0") _, out("v1") _, out("v2") _, out("v3") _, out("v4") _, out("v5") _, out("v6") _,
-            out("v7") _, out("v8") _, out("v9") _, out("v10") _, out("v11") _, out("v12") _, out("v13") _, out("v14") _,
-            out("v15") _, out("v16") _, out("v17") _, out("v18") _, out("v19") _, out("v20") _, out("v21") _,
-            out("v22") _, out("v23") _, out("v24") _, out("v25") _, out("v26") _, out("v27") _, out("v28") _,
-            out("v29") _, out("v30") _, out("v31") _, out("p0") _, out("p1") _, options(nostack));
-    }
-}
-/// 32 rows of `pairs` pairs of f16 (`stride` pairs apart) side by side: o[pair][row].
-unsafe fn pack(x: *const u32, stride: usize, pairs: usize, o: *mut u32) {
-    unsafe {
-        for r in (0..32).step_by(4) {
-            let p = [0, 1, 2, 3].map(|i| x.add((r + i) * stride));
-            for c in (0..pairs).step_by(4) {
-                let v = p.map(|p| vld1q_u32(p.add(c)));
-                let (a, b) = (vtrnq_u32(v[0], v[1]), vtrnq_u32(v[2], v[3]));
-                let d = |x| vreinterpretq_u64_u32(x);
-                let w = [
-                    vtrn1q_u64(d(a.0), d(b.0)),
-                    vtrn1q_u64(d(a.1), d(b.1)),
-                    vtrn2q_u64(d(a.0), d(b.0)),
-                    vtrn2q_u64(d(a.1), d(b.1)),
-                ];
-                for (i, w) in w.into_iter().enumerate().take(pairs - c) {
-                    vst1q_u32(o.add((c + i) * 32 + r), vreinterpretq_u32_u64(w));
-                }
-            }
-        }
-    }
-}
-/// Eight f32s as f16.
-#[inline(always)]
-unsafe fn half(s: *const f32) -> uint16x8_t {
-    unsafe {
-        let (a, b) = (vld1q_f32(s), vld1q_f32(s.add(4)));
-        let h: uint16x8_t;
-        asm!("fcvtn {0:v}.4h, {1:v}.4s", "fcvtn2 {0:v}.8h, {2:v}.4s", out(vreg) h, in(vreg) a, in(vreg) b,
-            options(pure, nomem, nostack));
-        h
-    }
-}
 /// `pack` for 32 rows of f32, `cols` long and `stride` apart; t holds 32 x cols values.
 unsafe fn pack_f(x: *const f32, stride: usize, cols: usize, t: *mut u16, o: *mut u32) {
     unsafe {
         for r in 0..32 {
-            for c in (0..cols).step_by(8) {
-                vst1q_u16(t.add(r * cols + c), half(x.add(r * stride + c)));
-            }
+            to_f16(t.add(r * cols), x.add(r * stride), cols);
         }
         pack(t as *const u32, cols / 2, cols / 2, o);
     }
@@ -169,35 +116,6 @@ fn product(th: &Th, w: &[u16], rows: usize, cols: usize, x: P<f32>, xs: usize, n
                 }
             })
         });
-    }
-}
-unsafe fn norm(x: *const f32, o: *mut f32, w: &[Vec<f32>; 2]) {
-    unsafe {
-        let x = std::slice::from_raw_parts(x, N);
-        let four = |f: &dyn Fn(float32x4_t) -> float32x4_t| {
-            let s = x.chunks_exact(4).fold(vdupq_n_f32(0.0), |s, c| vaddq_f32(s, f(vld1q_f32(c.as_ptr()))));
-            vaddvq_f32(s) / N as f32
-        };
-        let mean = four(&|v| v);
-        let m = vdupq_n_f32(mean);
-        let var = four(&|v| vmulq_f32(vsubq_f32(v, m), vsubq_f32(v, m)));
-        let inv = 1.0 / (var + 1e-6).sqrt();
-        for i in 0..N {
-            *o.add(i) = (x[i] - mean) * inv * w[0][i] + w[1][i];
-        }
-    }
-}
-/// x = gelu(x + b), by the usual tanh formula
-unsafe fn gelu(x: *mut f32, b: &[f32]) {
-    unsafe {
-        let one = vdupq_n_f32(1.0);
-        for i in (0..b.len()).step_by(4) {
-            let v = vaddq_f32(vld1q_f32(x.add(i)), vld1q_f32(b.as_ptr().add(i)));
-            let t = vmulq_f32(vmulq_n_f32(v, 0.797_884_6), vfmaq_n_f32(one, vmulq_f32(v, v), 0.044_715));
-            // (1 + tanh t) / 2 = 1 / (1 + exp(-2t))
-            let s = vdivq_f32(one, vaddq_f32(one, exp4(vmulq_n_f32(t, -2.0))));
-            vst1q_f32(x.add(i), vmulq_f32(v, s));
-        }
     }
 }
 unsafe fn add(x: *mut f32, y: *const f32, b: &[f32]) {
@@ -231,7 +149,7 @@ impl Tower {
         let sum: Vec<f32> = sum.collect();
         let mut conv = vec![0; sum.len()];
         for (s, o) in sum.chunks_exact(8).zip(conv.chunks_exact_mut(8)) {
-            unsafe { vst1q_u16(o.as_mut_ptr(), half(s.as_ptr())) };
+            unsafe { to_f16(o.as_mut_ptr(), s.as_ptr(), 8) };
         }
         Ok(Tower {
             blk: blk.collect(),
@@ -361,10 +279,7 @@ fn attend(th: &Th, z: P<f32>, n: usize, o: P<f32>, pk: P<u32>) {
             pack_f(at(g0, 1), 3 * N, HW, t as *mut u16, kp(h).add(g0 * HW / 2));
             for t in (g0..(g0 + 32).min(n)).step_by(2) {
                 for c in (0..HW).step_by(8) {
-                    let v = vzipq_u16(half(at(t, 2).add(c)), half(at(t + 1, 2).add(c)));
-                    let o = vp(h, c / 32 * 32).add(t * 16 + c % 32) as *mut u16;
-                    vst1q_u16(o, v.0);
-                    vst1q_u16(o.add(8), v.1);
+                    put2(at(t, 2).add(c), at(t + 1, 2).add(c), vp(h, c / 32 * 32), t, c % 32);
                 }
             }
         })
@@ -380,34 +295,7 @@ fn attend(th: &Th, z: P<f32>, n: usize, o: P<f32>, pk: P<u32>) {
             for k in 0..g {
                 tile(q, kp(h).add(k * 16 * HW), HW / 2, s.add(k * 32 * 32), 32);
             }
-            let scale = 1.0 / (HW as f32).sqrt();
-            // a softmax down each of the 32 columns
-            for c in (0..32).step_by(8) {
-                let at = |k: usize| s.add(k * 32 + c);
-                let mut m = [vdupq_n_f32(f32::MIN); 2];
-                for k in 0..n {
-                    m = [0, 1].map(|j| vmaxq_f32(m[j], vld1q_f32(at(k).add(4 * j))));
-                }
-                let mut sum = [vdupq_n_f32(0.0); 2];
-                for k in 0..n {
-                    for j in 0..2 {
-                        let p = at(k).add(4 * j);
-                        let e = exp4(vmulq_n_f32(vsubq_f32(vld1q_f32(p), m[j]), scale));
-                        vst1q_f32(p, e);
-                        sum[j] = vaddq_f32(sum[j], e);
-                    }
-                }
-                // the sums go into the result below: the largest score of a column is 1 here, so f16 holds them well
-                let inv = sum.map(|s| vdivq_f32(vdupq_n_f32(1.0), s));
-                vst1q_f32(q.add(c) as *mut f32, inv[0]);
-                vst1q_f32(q.add(c + 4) as *mut f32, inv[1]);
-                for k in (0..n).step_by(2) {
-                    let v = vzipq_u16(half(at(k)), half(at(k + 1)));
-                    let o = w.add(k * 16 + c) as *mut u16;
-                    vst1q_u16(o, v.0);
-                    vst1q_u16(o.add(8), v.1);
-                }
-            }
+            softmax(s, n, 1.0 / (HW as f32).sqrt(), q as *mut f32, w);
             for c in (0..HP).step_by(32) {
                 tile(vp(h, c), w, n / 2, y.add(c), HP);
             }

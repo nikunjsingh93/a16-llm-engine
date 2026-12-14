@@ -27,6 +27,10 @@ pub struct Stats {
 const PICS: usize = 32;
 /// how many states are kept
 const KEPT: usize = 8;
+/// Seconds a pass of 1 to 4 tokens takes, and a draft, until they are measured.
+const TV: [f64; SMALL] = if cfg!(target_arch = "aarch64") { [0.030, 0.037, 0.044, 0.051] } else { [0.070, 0.081, 0.091, 0.097] };
+const TD: f64 = if cfg!(target_arch = "aarch64") { 0.002 } else { 0.0036 };
+
 pub struct Runner {
     pub md: &'static Model,
     pub pool: Pool,
@@ -54,21 +58,22 @@ impl Runner {
     pub fn new(md: &'static Model, cap: usize, c: Conf) -> Runner {
         let (fetch, rx) = std::sync::mpsc::channel::<([u32; 3], usize)>();
         std::thread::spawn(move || {
+            crate::sys::aside();
             while let Ok((t, n)) = rx.recv() {
                 prefetch(md, &t[..n], n - 1, n);
             }
         });
         Runner {
             md,
-            pool: Pool::new(18),
+            pool: Pool::new(crate::pool::ALL),
             b: Buf::new(c.block.max(32)),
             st: State::new(cap),
             c,
             seen: Seen::new(),
             tail: vec![0.0; 4 * D],
             next: None,
-            tv: [0.030, 0.037, 0.044, 0.051],
-            td: 0.002,
+            tv: TV,
+            td: TD,
             stats: Stats::default(),
             kept: vec![],
             fetch,
@@ -160,13 +165,13 @@ impl Runner {
             let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(from));
             for _ in 0..12.min((n - from).div_ceil(32)) {
                 let next = next.clone();
-                s.spawn(move || loop {
+                s.spawn(move || { crate::sys::aside(); loop {
                     let a = next.fetch_add(32, std::sync::atomic::Ordering::Relaxed);
                     if a >= n {
                         break;
                     }
                     prefetch(md, ids, a, a + 32);
-                });
+                } });
             }
             self.blocks(toks, go)
         })

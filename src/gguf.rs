@@ -93,6 +93,11 @@ impl Gguf {
         let (bl, bb) = block(t.ty);
         &self.maps[t.part].as_ref().unwrap().all()[t.off..t.off + t.cols / bl * bb * t.rows * t.n3]
     }
+    /// Says that a tensor won't be read again.
+    pub fn done(&self, _t: &T) {
+        #[cfg(target_os = "linux")]
+        self.maps[_t.part].as_ref().unwrap().release(_t.off, self.data(_t).len());
+    }
     pub fn f32s(&self, n: &str) -> Vec<f32> {
         let t = self.tensor(n);
         let d = self.data(t);

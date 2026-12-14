@@ -54,10 +54,51 @@ Accuracy is close to ToRc's, slightly behind it; llama.cpp's was not measured. B
 
 How it works, what was tried, and what the numbers do and don't show: [docs/FINDINGS.md](docs/FINDINGS.md).
 
+## On a Linux server (x86-64 with AVX2)
+
+The same engine also runs on a Ryzen 5 6600H (6 cores, 32 GB of DDR5, Ubuntu, the processor's boost off against heat), with kernels of
+its own. Tokens a second there, with the same model file:
+
+| | llama.cpp b12973 | this engine |
+|---|---|---|
+| Reading | 42 | **86–93** |
+| Writing, benchmark texts | 11.4 | **18–19** (14 without drafts; 27 on one text) |
+| Writing, chat prompts through the server | not measured | **20–25** |
+
+llama.cpp was measured with its own benchmark and without drafting, not with the same prompts. Accuracy is the same as on the laptop: KL 0.089 on
+both texts. It takes 21 to 24 s to load, about 25 GB of memory, and reached 77 °C. With Rust and a C compiler installed:
+
+```bash
+cargo build --release
+./start.sh          # settings are in settings-linux.txt; the model is found here, in ~/Models/Qwen4-35B-Atomic, or by A16_MODEL
+```
+
+`start.sh` runs a launcher (`a16 gate`): a small process that is always there. It loads the model when a request comes (about 24 s) and ends the
+engine after `idle` seconds without one (600), which frees its memory. `POST /models/load` and `/models/unload` do it by hand.
+`/v1/models` says which state it is in.
+
+It listens on that machine only, unless `host = 0.0.0.0` and `key = <file with an API key>` are set. Then clients send the key as OpenAI's do
+(`Authorization: Bearer ...`), and the chat page asks for it once. The key travels unencrypted over plain HTTP: on a network you
+don't trust, use an SSH tunnel or an HTTPS proxy.
+
+To start it at boot, as a systemd user service (and once `loginctl enable-linger`): `~/.config/systemd/user/a16.service` with
+
+```ini
+[Service]
+Environment=A16_SETTINGS=%h/my-settings.txt
+ExecStart=%h/a16-llm-engine/start.sh
+Restart=on-failure
+OOMScoreAdjust=500
+[Install]
+WantedBy=default.target
+```
+
+then `systemctl --user enable --now a16`.
+
 ## What you need
 
 - A Snapdragon X2 Elite Extreme laptop (18 cores, SME, i8mm) with 48 GB, running Windows 11. The thread layout is fixed to
-  this chip. It will not run on x86, and other ARM chips are untested.
+  this chip; other ARM chips are untested. (Or the Linux server above.)
 - About 24 GB of free memory (30 GB for a full 128k context) and 39 GB of disk, on an SSD.
 - The model as GGUF in two parts. It was made and tested with
   `Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf` and its second part (the "Atomic" Q4_K_M). The model is not
@@ -117,7 +158,7 @@ Pictures are JPEG or PNG, sent in the message as OpenAI's `image_url` parts hold
 (`data:image/png;base64,...`); web addresses and file paths are refused. The chat page takes them by button, paste or drop, in any
 format the browser reads.
 
-It answers this computer only, one reply at a time (others wait).
+It answers this computer only (the Linux launcher can let others in, with a key), one reply at a time (others wait).
 
 ## Tests
 
@@ -138,7 +179,7 @@ In Git Bash. The scripts find the model as `start.cmd` does.
 
 ## Limits
 
-- One model, one machine. No video or sound, no batching of several users.
+- One model, two machines. No video or sound, no batching of several users.
 - It is new: one serious bug was found and fixed on its first day (see the findings), and there may be more.
 - Not tested: battery power. Interlaced PNGs and CMYK JPEGs are refused by the API, and a photo's rotation mark is ignored there
   (the chat page handles both).

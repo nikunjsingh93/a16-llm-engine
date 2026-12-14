@@ -5,7 +5,7 @@ Lasting knowledge. What is going on right now is in [HANDOFF.md](HANDOFF.md).
 ## Overview
 
 An inference engine for Qwen4-35B-A3B (Q4 GGUF) on an ASUS Zenbook A16, written from scratch to be as fast as possible there.
-It has a local server with a chat page and an OpenAI-style API.
+It has a local server with a chat page and an OpenAI-style API. Since 2026-12-13 it also runs on an x86-64 Linux server (Ryzen 5 6600H, AVX2).
 
 ## Technology Stack
 
@@ -28,7 +28,9 @@ It has a local server with a chat page and an OpenAI-style API.
 | `src/kern.rs` | weight layouts, matrix kernels (SME, SMMLA, SDOT), rounding to int8 |
 | `src/vision.rs`, `image.rs` | the vision tower; JPEG and PNG decoding, resizing, base64 |
 | `src/load.rs`, `gguf.rs` | weights into this engine's layout; the GGUF reader |
-| `src/pool.rs`, `sys.rs` | pinned threads and barriers; Windows calls |
+| `src/pool.rs`, `sys.rs`, `linux.rs` | pinned threads and barriers; Windows calls; the same for Linux |
+| `src/arm`, `src/x86` | the kernels of `kern`, `attn`, `delta` and `vision` for each processor, under the same names |
+| `start.sh`, `settings-linux.txt` | starting the server on Linux |
 | `tools/exact` | an early copy of the engine that can compute without 8-bit rounding: the reference for accuracy |
 | `tools/probe` | a benchmark of the machine (one file, `rustc -O -Ctarget-cpu=native`) |
 | `tests/tokens`, `tests/text` | token files (int32) and a long text |
@@ -87,6 +89,20 @@ Git), else `Documents\Models\Qwen4-35B-Atomic`.
 
 **Environment**: `A16_MODEL`, `A16_WARM`, `TWO` (which second int8 planes are on; default 7, all).
 
+## The x86-64 Linux version
+
+- Shared code holds layouts and logic; `#[path]` modules named `arch` hold the kernels. Both kinds form the same integer sums from the same weight
+  layout; rounding in f32 differs a little.
+- On x86 there is one path: `mul` and `expert_batch` use the vector kernels too, on plain rows (`PACKED` is false, `Pk` is rows).
+- 6 threads for reading and writing on cores 0, 2 .. 10 (`CORES`, `PT`, `DT` in `pool.rs`); helper threads go to the second hardware threads.
+- No warm-up of the n-gram table there: 32 GB have no room for it, and its mapping is marked as read at scattered places.
+- The loader releases each tensor's file pages once copied. Without that Linux swaps out weights (FINDINGS).
+- `tools/exact` is ARM only: copy `short.f32` and `long.f32` from the Zenbook's `target/check` before `accuracy.sh`.
+- `src/gate.rs` is the launcher (`a16 gate`, `start.sh`). It is a process of its own because `sys::alloc` never frees: unloading is ending the
+  engine. The engine behind it still listens to 127.0.0.1 only, on a port the launcher picks; the launcher checks the key, or without one
+  Host and Origin. It refuses to let other machines in without a key, and to load with less than 26 GB free.
+- Expected from `accuracy.sh` there: KL 0.089 on both texts, the same bits for 1, 3 and 4 a pass, one hash for all draft settings.
+
 ## Development Commands
 
 - Install: Rust and the Visual Studio C++ build tools for ARM64
@@ -112,7 +128,8 @@ draft settings.
 - **Drafts with the model's own block**, their number chosen from probabilities and measured times.
 - **The vision tower is f16, not int8.** It amplifies rounding: ToRc's 8-bit tower is 17% off the f32 result, this one 1 to 3%.
   The widening FMOPA does 2.3 T products a second, twice what f32 does, and NEON adds nothing to it.
-- **The server is for this machine only**: it listens on 127.0.0.1 and checks Host and Origin, so web pages can't use it.
+- **The server is for this machine only**: it listens on 127.0.0.1 and checks Host and Origin, so web pages can't use it. Other
+  machines come in through the launcher alone, with a key (the owner's wish for the Linux server, 2026-12-13).
 
 ## Known Issues and Pitfalls
 
@@ -131,6 +148,7 @@ Fixed, not to be repeated:
   away) does not. `follow=1` (`sys::follow_parent`) waits for the parent process and exits with it.
 - *Progressive JPEGs with reduced colour came out garbled*: the decoder taken from ToRc walked single-component scans in
   interleaved order. `tests/pictures/prog.jpg` guards it.
+- *A client that left was not noticed* when it had not asked for a stream: its whole prompt was read. `serve::gone` looks at the socket.
 - *The tower's heads are 72 wide*, not 64 (1152 / 16). The numpy version (`scripts/vision-check.py`) showed it.
 
 Approaches that failed:

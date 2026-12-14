@@ -186,7 +186,29 @@ buffers and dies at the next one, so all weights are in one. If it fails, it end
 
 Not measured: battery use, writing with `npu=1`, very long chats. Not tried: the busiest routed experts on the NPU.
 
+## The x86 version (Ryzen 5 6600H, Linux, 2026-12-13)
+
+Six Zen 3+ cores at 3.2 GHz (boost off), AVX2 without VNNI. Medians or ranges of several runs:
+
+- Reading 86 to 93 tokens a second, writing 14 without drafts and 18 to 19 with them. A pass of 1 to 4 tokens takes 71, 81, 91 and 97 ms.
+- **Writing waits for memory.** The dense int8 products run at about 48 GB/s. Fetching weights ahead of use changed nothing. The routed experts
+  take 25 of 71 ms, at roughly 30 GB/s: the one place where something may be left.
+- **Reading waits for the cores.** The kernels do 390 (int8) to 520 (4 bits) G products a second on 6 threads, and 12 threads do no more.
+- 12 threads write slower than 6 (15 against 19) and run hotter; 5, 6 and 8 are equal.
+- K-quants are multiplied without expanding them to int8: VPMADDUBSW wants one unsigned side, and theirs is. 8, 4 or 2 steps (4, 5, 6 bits) fit in
+  16 bits before widening. One unpacked piece serves all of a batch's tokens.
+- Reading and writing use the same kernels, so a block of 256, 512 or 1024 tokens gives the same last logits.
+
+**The slow first prompt.** It read at 50 to 70 tokens a second instead of 93, and looked like the SSD. It was not: while loading, Linux kept
+the model file's pages and swapped out 3.5 GB of the weights made from them; the first prompt brought them back. Each tensor's pages are now
+released once it is copied (`Gguf::done`). Two wrong guesses came first (helper threads, the warm-up); sampling `/proc/<pid>/status` and
+`/proc/vmstat` once a second showed it at once.
+
+Also: a Linux thread inherits its parent's core pinning, so helper threads have to be moved off the engine's cores (`sys::aside`).
+
 ## Ideas not tried
+
+- The x86 version: experts in the order they lie in memory, to come closer to the memory's speed when writing.
 
 - Helper threads that expand experts for the SME threads while reading.
 - bf16 keys and values (BFMMLA) for attention.

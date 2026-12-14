@@ -2,6 +2,7 @@
 mod attn;
 mod chat;
 mod delta;
+mod gate;
 mod gguf;
 mod image;
 mod json;
@@ -11,6 +12,10 @@ mod model;
 mod pool;
 mod run;
 mod serve;
+#[cfg(windows)]
+mod sys;
+#[cfg(target_os = "linux")]
+#[path = "linux.rs"]
 mod sys;
 mod tok;
 mod uniflags;
@@ -53,12 +58,13 @@ fn settings(text: &str) -> Result<Vec<(String, String)>, String> {
             "drafts" => 0..=3,
             "most" => 64..=4096,
             "block" => 256..=4096,
-            "pt" | "dt" => 1..=18,
-            "mmproj" => {
+            "pt" | "dt" => 1..=pool::ALL,
+            "idle" => 0..=86400,
+            "mmproj" | "host" | "key" => {
                 o.push((k, v.to_string()));
                 continue;
             }
-            _ => return Err(bad("no such setting (ctx, port, mmproj, most, drafts, block, pt, dt)")),
+            _ => return Err(bad("no such setting (ctx, port, mmproj, most, drafts, block, pt, dt, host, key, idle)")),
         };
         if !number(v).is_some_and(|n| within.contains(&n)) {
             return Err(bad(&format!("this takes a number from {} to {}", within.start(), within.end())));
@@ -94,21 +100,24 @@ fn top(l: &[f32]) -> u32 {
 /// a16 tok <model.gguf> text=<file> out=<int32 file>: tokens of a text
 /// a16 see <mmproj.gguf> image=<file> [out=<f32 file>] [most=1024] [rounds=3]: the vision tower alone
 /// a16 serve <model.gguf> [settings=<file>] [port=8190] [ctx=32768] [mmproj=<file>|off] [most=1024] [follow=1]: the server and chat page
+/// a16 gate <model.gguf> [host=127.0.0.1] [key=<file>] [idle=600] and serve's: starts the server when it is asked something, ends it when idle
 /// a16 run <model.gguf> tokens=<int32 file> [n=] [block=] [gen=] [rounds=] [dt=] [pt=] [dump= from= step=]
 /// The vision file: the one named, or the one beside the model.
-fn eye(model: &std::path::Path) -> Option<vision::Tower> {
-    let p = match arg("mmproj") {
-        Some(p) if p == "off" => return None,
-        Some(p) => p.into(),
+fn eye_file(model: &std::path::Path) -> Option<std::path::PathBuf> {
+    match arg("mmproj") {
+        Some(p) if p == "off" => None,
+        Some(p) => Some(p.into()),
         None => {
             let d = std::fs::read_dir(model.parent()?).ok()?;
             let mut v: Vec<_> = d.flatten().map(|e| e.path()).collect();
             v.retain(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("mmproj")));
             v.sort();
-            v.into_iter().next()?
+            v.into_iter().next()
         }
-    };
-    vision::Tower::open(&p).map_err(|e| eprintln!("no pictures: {e}")).ok()
+    }
+}
+fn eye(model: &std::path::Path) -> Option<vision::Tower> {
+    vision::Tower::open(&eye_file(model)?).map_err(|e| eprintln!("no pictures: {e}")).ok()
 }
 fn see() {
     vision::test();
@@ -116,15 +125,53 @@ fn see() {
     let p = image::decode(&std::fs::read(arg("image").unwrap()).unwrap()).unwrap();
     let (w, h) = vision::fit(p.w, p.h, num("most", 1024));
     println!("{} x {} read at {w} x {h}: {} tokens", p.w, p.h, w * h / vision::CELL / vision::CELL);
-    let (p, pool) = (p.resize(w, h), pool::Pool::new(18));
+    let (p, pool) = (p.resize(w, h), pool::Pool::new(pool::ALL));
     for _ in 0..num("rounds", 3) {
         let i = Instant::now();
-        let v = t.see(&pool, num("pt", 18), &p);
+        let v = t.see(&pool, num("pt", pool::PT), &p);
         println!("{:.3} s", i.elapsed().as_secs_f64());
         if let Some(o) = arg("out") {
             std::fs::write(o, v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
         }
     }
+}
+fn read_settings() {
+    if let Some(f) = arg("settings") {
+        let r = std::fs::read_to_string(&f).map_err(|e| e.to_string()).and_then(|x| settings(&x));
+        let _ = SETTINGS.set(r.unwrap_or_else(|e| {
+            eprintln!("{f}, {e}");
+            std::process::exit(1)
+        }));
+    }
+}
+/// The launcher: its own options, and the same ones handed on to the engine it starts.
+fn gate() {
+    read_settings();
+    let model = std::env::args().nth(2).expect("a16 gate <first.gguf> [key=<file>] [host=] [idle=]");
+    let stop = |e: String| -> ! {
+        eprintln!("{e}");
+        std::process::exit(1)
+    };
+    if !std::path::Path::new(&model).is_file() {
+        stop(format!("no model at {model}"));
+    }
+    let keys = arg("key").map_or(vec![], |f| {
+        let t = std::fs::read_to_string(&f).unwrap_or_else(|e| stop(format!("{f}: {e}")));
+        let v: Vec<String> = t.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+        if v.is_empty() { stop(format!("{f} holds no key")) }
+        v
+    });
+    let most = if eye_file(std::path::Path::new(&model)).is_some() { num("most", 1024).clamp(64, model::CELLS as usize) } else { 0 };
+    let mine = ["port=", "host=", "key=", "idle=", "follow="];
+    let rest = std::env::args().skip(3).filter(|a| !mine.iter().any(|m| a.starts_with(m)));
+    gate::run(gate::Conf {
+        host: arg("host").unwrap_or("127.0.0.1".into()),
+        port: num("port", 8190) as u16,
+        keys,
+        idle: std::time::Duration::from_secs(num("idle", 600) as u64),
+        models: serve::models(num("ctx", 32768), most),
+        args: ["serve".to_string(), model].into_iter().chain(rest).collect(),
+    })
 }
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("kern") {
@@ -151,23 +198,20 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("see") {
         return see();
     }
+    if std::env::args().nth(1).as_deref() == Some("gate") {
+        return gate();
+    }
     let path = std::env::args().nth(2).expect("a16 run <first.gguf> tokens=<file>");
     if std::env::args().nth(1).as_deref() == Some("serve") {
         if num("follow", 0) == 1 {
             sys::follow_parent();
         }
-        if let Some(f) = arg("settings") {
-            let r = std::fs::read_to_string(&f).map_err(|e| e.to_string()).and_then(|x| settings(&x));
-            let _ = SETTINGS.set(r.unwrap_or_else(|e| {
-                eprintln!("{f}, {e}");
-                std::process::exit(1)
-            }));
-        }
+        read_settings();
         let p = path.clone();
         // the tokenizer needs no model: read beside it
         let tk = std::thread::spawn(move || tok::Tok::new(&gguf::Gguf::open(std::path::Path::new(&p))));
         let md: &'static Model = Box::leak(Box::new(Model::load(std::path::Path::new(&path))));
-        let c = run::Conf { pt: num("pt", 18), dt: num("dt", 12), block: num("block", 2048), drafts: num("drafts", 3) };
+        let c = run::Conf { pt: num("pt", pool::PT), dt: num("dt", pool::DT), block: num("block", 2048), drafts: num("drafts", 3) };
         let eye = eye(std::path::Path::new(&path));
         let most = num("most", 1024).clamp(64, model::CELLS as usize);
         return serve::serve(md, &tk.join().unwrap(), c, num("ctx", 32768), num("port", 8190) as u16, eye, most);
@@ -178,8 +222,8 @@ fn main() {
     let raw = std::fs::read(arg("tokens").unwrap()).unwrap();
     let tk: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
     let n = num("n", tk.len()).min(tk.len());
-    let (block, dt, pt, gen_n) = (num("block", 2048), num("dt", 12), num("pt", 18), num("gen", 64));
-    let pool = pool::Pool::new(18);
+    let (block, dt, pt, gen_n) = (num("block", 2048), num("dt", pool::DT), num("pt", pool::PT), num("gen", 64));
+    let pool = pool::Pool::new(pool::ALL);
     let mut st = State::new(n + gen_n + 64);
     let b = Buf::new(block.max(8));
     let l = |i: usize| unsafe { b.logits.sl(i * VOCAB, VOCAB) as &[f32] };
@@ -297,10 +341,10 @@ fn kl() {
 /// Jobs of all sizes, close together and after pauses long enough for the threads to park: every item must run once.
 fn pool_test() {
     use std::sync::atomic::{AtomicU64, Ordering::*};
-    let pool = pool::Pool::new(18);
+    let pool = pool::Pool::new(pool::ALL);
     let (t, mut jobs, mut worst) = (Instant::now(), 0u64, 0.0f64);
     while t.elapsed().as_secs() < 60 {
-        let (nt, n) = ([1, 12, 18, 2, 12, 18, 7][jobs as usize % 7], jobs as usize % 97);
+        let (nt, n) = ([1, 12, pool::ALL, 2, 12, pool::ALL, 7][jobs as usize % 7], jobs as usize % 97);
         let c = AtomicU64::new(0);
         let i = Instant::now();
         pool.run(nt, &|th: &pool::Th| {
@@ -318,11 +362,51 @@ fn pool_test() {
     println!("{jobs} jobs right, the slowest took {:.2} ms", worst * 1e3);
 }
 
+/// The matrix kernels' speed, over private pieces of an expert's size (in the cache) and of 64 MB (from memory).
+#[cfg(target_arch = "x86_64")]
+fn kbench() {
+    use kern::*;
+    use std::sync::atomic::{AtomicU64, Ordering::*};
+    let pool = pool::Pool::new(pool::ALL);
+    for (what, bits) in [("int8", 8), ("6 bits", 6), ("5 bits", 5), ("4 bits", 4)] {
+        for (place, e) in [("cache", 1), ("memory", 64 / pool::ALL)] {
+            for nv in [1, 4, 64] {
+                let mut line = format!("{what:7} {place:7} {nv:3} vectors:");
+                for nt in [1, 6, 12] {
+                    let c = AtomicU64::new(0);
+                    pool.run(nt, &|th: &pool::Th| unsafe {
+                        let (rows, cols) = (64, 2048);
+                        let e = e * 8;
+                        let w = W8::new(if bits == 8 { rows * e } else { 32 }, cols);
+                        let k = Kq::new(if bits == 8 { 4 } else { bits }, rows, cols, if bits == 8 { 1 } else { e });
+                        std::ptr::write_bytes(w.p, 1, w.padded() * cols);
+                        std::ptr::write_bytes(k.p, 1, k.stride * if bits == 8 { 1 } else { e });
+                        let q = vec![3i8; 64 * cols];
+                        let (s, b) = (vec![1f32; 64 * segs(cols)], vec![48i32; 64 * cols / 16]);
+                        let x: Vec<Vx> = (0..nv).map(|i| Vx { q: q[i * cols..].as_ptr(), s: s[i * segs(cols)..].as_ptr(), b: b[i * cols / 16..].as_ptr(), q2: std::ptr::null(), s2: std::ptr::null(), b2: std::ptr::null() }).collect();
+                        let mut y = vec![0f32; nv * rows * e];
+                        let o: Vec<*mut f32> = (0..nv).map(|i| y.as_mut_ptr().add(i * rows * e)).collect();
+                        th.barrier();
+                        let (t, mut n) = (Instant::now(), 0u64);
+                        while t.elapsed().as_millis() < 200 {
+                            if bits == 8 { w8_vec(&w, 0, rows * e / 16, &x, &o) } else { for i in 0..e { kq_vec(&k, i, 0, rows / 16, &x, &o) } }
+                            n += 1;
+                        }
+                        c.fetch_add((n as f64 * (rows * cols * nv * e) as f64 / t.elapsed().as_secs_f64() / 1e7) as u64, Relaxed);
+                    });
+                    line += &format!("  {nt:2} threads {:6.1}", c.load(Relaxed) as f64 / 100.0);
+                }
+                println!("{line} GMAC/s");
+            }
+        }
+    }
+}
+#[cfg(target_arch = "aarch64")]
 /// The batch kernels' speed: which threads do what, over private matrices of an expert's size.
 fn kbench() {
     use kern::*;
     use std::sync::atomic::{AtomicU64, Ordering::*};
-    let pool = pool::Pool::new(18);
+    let pool = pool::Pool::new(pool::ALL);
     for nt in [1, 12, 18] {
         for rows in [64, 128] {
             let c = AtomicU64::new(0);

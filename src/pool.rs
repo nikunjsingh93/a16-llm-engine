@@ -5,7 +5,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::*};
 
 /// Cores in the order threads take them: one owner of each cluster's matrix unit first, then the clusters in turn.
+#[cfg(target_arch = "aarch64")]
 const CORES: [usize; 18] = [6, 12, 0, 7, 13, 1, 8, 14, 2, 9, 15, 3, 10, 16, 4, 11, 17, 5];
+/// (Ryzen 5 6600H: the six cores, then each one's second thread)
+#[cfg(target_arch = "x86_64")]
+const CORES: [usize; 12] = [0, 2, 4, 6, 8, 10, 1, 3, 5, 7, 9, 11];
+/// The most threads there are, and how many read and how many write unless told otherwise.
+pub const ALL: usize = CORES.len();
+pub const PT: usize = if cfg!(target_arch = "aarch64") { ALL } else { 6 };
+pub const DT: usize = if cfg!(target_arch = "aarch64") { 12 } else { 6 };
 #[repr(align(128))]
 struct Pad<T>(T);
 struct Sh {

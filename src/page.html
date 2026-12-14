@@ -41,7 +41,10 @@ document.forms[0].onsubmit=async e=>{e.preventDefault();if(ctl){ctl.abort();retu
  mine.push({role:'user',content:pics.length?[...pics.map(url=>({type:'image_url',image_url:{url}})),{type:'text',text:q}]:q});pics=[];show();
  const det=document.createElement('details'),sum=document.createElement('summary'),th=document.createElement('div');sum.textContent='Thinking';det.append(sum,th);det.hidden=true;log.append(det);
  const out=add('m'),note=add('n','Reading…');main.scrollTop=1e9;ctl=new AbortController;$('go').textContent='Stop';let text='',think='';
- try{const r=await fetch('/v1/chat/completions',{method:'POST',signal:ctl.signal,headers:{'Content-Type':'application/json'},body:JSON.stringify({messages:mine,stream:true,reasoning_effort:$('ef').value})});
+ try{const body=JSON.stringify({messages:mine,stream:true,reasoning_effort:$('ef').value});let r;
+  // (the launcher asks for a key when other machines may use it; this browser keeps it)
+  for(;;){const k=localStorage.getItem('key');r=await fetch('/v1/chat/completions',{method:'POST',signal:ctl.signal,headers:{'Content-Type':'application/json',...k&&{Authorization:'Bearer '+k}},body});
+   if(r.status!=401)break;const n=prompt('This server needs its API key:');if(!n)break;localStorage.setItem('key',n.trim())}
   if(!r.ok)throw Error((await r.json()).error?.message||r.status);
   const rd=r.body.pipeThrough(new TextDecoderStream).getReader();let b='';
   for(;;){const{done,value}=await rd.read();if(done)break;b+=value;let i;

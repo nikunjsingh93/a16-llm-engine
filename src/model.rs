@@ -7,7 +7,6 @@ use crate::gguf;
 use crate::kern::*;
 use crate::load::*;
 use crate::pool::{Pool, Th};
-use std::arch::aarch64::*;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
 
 const NU: usize = 8;
@@ -170,8 +169,13 @@ struct Plane {
 impl Plane {
     fn new(n: usize, cols: usize) -> Plane {
         let (m, k) = (n * cols, n * segs(cols));
-        Plane { q: P::new(m), pk: P::new(m), s: P::new(k), ps: P::new(k), b: P::new(m / 16) }
+        // (only ARM's kernels read packed groups)
+        let (mp, kp) = if PACKED { (m, k) } else { (1, 1) };
+        Plane { q: P::new(m), pk: P::new(mp), s: P::new(k), ps: P::new(kp), b: P::new(m / 16) }
     }
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn pack(&self, _: usize, _: usize) {}
+    #[cfg(target_arch = "aarch64")]
     unsafe fn pack(&self, g: usize, c: usize) {
         let r = std::array::from_fn(|i| self.q.at((g * 16 + i) * c) as *const i8);
         let s = std::array::from_fn(|i| self.s.at((g * 16 + i) * segs(c)) as *const f32);
@@ -196,9 +200,9 @@ impl Q {
         let (c, g) = (self.cols, segs(self.cols));
         let f = |p: &Plane| Plane {
             q: P(p.q.at(t0 * c)),
-            pk: P(p.pk.at(t0 * c)),
+            pk: if PACKED { P(p.pk.at(t0 * c)) } else { p.pk },
             s: P(p.s.at(t0 * g)),
-            ps: P(p.ps.at(t0 * g)),
+            ps: if PACKED { P(p.ps.at(t0 * g)) } else { p.ps },
             b: P(p.b.at(t0 * c / 16)),
         };
         Q { a: f(&self.a), two: self.two.as_ref().map(f), cols: c }
@@ -218,7 +222,13 @@ impl Q {
         }
         v
     }
+    /// The vectors from v on, as `mul` takes them.
+    #[cfg(target_arch = "x86_64")]
+    fn pk(&self, v: usize, n: usize) -> Pk {
+        Pk { v: self.vx(v), cols: self.cols, n }
+    }
     /// The packed vectors from v (a multiple of 16) on.
+    #[cfg(target_arch = "aarch64")]
     fn pk(&self, v: usize, n: usize) -> Pk {
         let (c, a) = (self.cols, &self.a);
         let (p2, xs2) = match &self.two {
@@ -453,13 +463,7 @@ fn mix(th: &Th, m: &Mixer, b: &Buf, a: usize, n: usize, add: bool, lp: &mut Lap)
     });
     // the gates and the gated mean together, w positions of the four streams an item
     let step = |t: usize, c: usize, w: usize, gp: *const f32| unsafe {
-        for i in (0..w).step_by(4) {
-            let mut a = vdupq_n_f32(0.0);
-            for s in 0..4 {
-                a = vfmaq_f32(a, vld1q_f32(b.xn.at(t * D4 + s * D + c + i)), sig4(vld1q_f32(gp.add(s * w + i))));
-            }
-            vst1q_f32(b.mix.at(t * D + c + i), vmulq_n_f32(a, 0.25));
-        }
+        gate4(b.xn.at(t * D4 + c), D, gp, w, b.mix.at(t * D + c), w);
     };
     if n <= SMALL {
         let v: [Vx; SMALL] = std::array::from_fn(|t| b.ql.vx(t.min(n - 1)));
@@ -526,14 +530,7 @@ unsafe fn rec_head(
             let row = |i: usize| {
                 if t + i < 3 { hist.at((t + i) * D4 + c0) as *const f32 } else { x(t + i - 3).add(c0) }
             };
-            let (a, w) = ([row(0), row(1), row(2), row(3)], r.conv.as_ptr().add(c0));
-            for c in (0..nc).step_by(4) {
-                let mut s = vmulq_f32(vld1q_f32(a[0].add(c)), vld1q_f32(w.add(c)));
-                for k in 1..4 {
-                    s = vfmaq_f32(s, vld1q_f32(a[k].add(c)), vld1q_f32(w.add(k * D4 + c)));
-                }
-                vst1q_f32(y.add(c), vmulq_f32(s, sig4(s)));
-            }
+            taps4([row(0), row(1), row(2), row(3)], r.conv.as_ptr().add(c0), D4, y, nc);
         };
         let (mut q, mut k, mut v) = ([0f32; 128], [0f32; 128], [0f32; 128]);
         let mut src = st.0.at(h * 16384 + r0 * 128);
@@ -692,16 +689,6 @@ fn rec(th: &Th, r: &Rec, b: &Buf, st: &State, ri: usize, n: usize, lp: &mut Lap)
     lp.lap(5);
 }
 
-unsafe fn to_f16(d: *mut u16, s: *const f32, n: usize) {
-    unsafe {
-        for i in (0..n).step_by(4) {
-            let h: uint16x4_t;
-            let x = vld1q_f32(s.add(i));
-            std::arch::asm!("fcvtn {0:v}.4h, {1:v}.4s", out(vreg) h, in(vreg) x, options(pure, nomem, nostack));
-            vst1_u16(d.add(i), h);
-        }
-    }
-}
 type Cs = ([f32; 32], [f32; 32]);
 unsafe fn rope(v: *mut f32, cs: &Cs) {
     unsafe {
@@ -1077,7 +1064,54 @@ fn moe(th: &Th, m: &Moe, b: &Buf, n: usize, lp: &mut Lap) {
     });
     lp.lap(9);
 }
+/// One expert over up to 64 tokens. Its weights are used as they are: the kernels unpack a piece once for all tokens.
+#[cfg(target_arch = "x86_64")]
+unsafe fn expert_batch(_: bool, m: &Moe, b: &Buf, j: &Job, tok: impl Fn(u32) -> usize) {
+    const S5: usize = segs(512);
+    scratch(64 * 1024 * 4 + 2 * 64 * (512 + 32 * 4 + S5 * 4), |s| unsafe {
+        let k = j.tk.len();
+        let gu = s as *mut f32;
+        let plane = |i: usize| {
+            let q = s.add(64 * 1024 * 4 + i * 64 * (512 + 32 * 4 + S5 * 4)) as *mut i8;
+            let b = q.add(64 * 512) as *mut i32;
+            (q, b, b.add(64 * 32) as *mut f32)
+        };
+        let ((q, bs, xs), (q2, bs2, xs2)) = (plane(0), plane(1));
+        let two = b.qd.two.is_some();
+        let x: [Vx; 64] = std::array::from_fn(|v| b.qx.vx(tok(j.tk[v.min(k - 1)])));
+        let y: [*mut f32; 64] = std::array::from_fn(|v| gu.add(v * 1024));
+        match &m.ex {
+            _ if j.e == NE => w8_vec(&m.sgu, 0, 64, &x[..k], &y[..k]),
+            Ex::W { gu, .. } => w8_vec(&gu[j.e], 0, 64, &x[..k], &y[..k]),
+            Ex::K { gu, .. } => kq_vec(gu, j.e, 0, 64, &x[..k], &y[..k]),
+        }
+        let no = std::ptr::null();
+        let x: [Vx; 64] = std::array::from_fn(|v| {
+            let v = v.min(k - 1);
+            let mut x = Vx { q: q.add(v * 512), s: xs.add(v * S5), b: bs.add(v * 32), q2: no as *const i8, s2: no, b2: no as *const i32 };
+            if two {
+                (x.q2, x.s2, x.b2) = (q2.add(v * 512), xs2.add(v * S5), bs2.add(v * 32));
+            }
+            x
+        });
+        for v in 0..k {
+            let g = y[v];
+            silu_mul(g, g.add(512), 512);
+            quant(g, 512, q.add(v * 512), xs.add(v * S5), Some(bs.add(v * 32)));
+            if two {
+                quant2(g, 512, x[v].q, x[v].s, q2.add(v * 512), xs2.add(v * S5), Some(bs2.add(v * 32)));
+            }
+        }
+        let y: [*mut f32; 64] = std::array::from_fn(|v| b.pair.at(j.tk[v.min(k - 1)] as usize * D));
+        match &m.ex {
+            _ if j.e == NE => w8_vec(&m.sdown, 0, D / 16, &x[..k], &y[..k]),
+            Ex::W { down, .. } => w8_vec(&down[j.e], 0, D / 16, &x[..k], &y[..k]),
+            Ex::K { down, .. } => kq_vec(down, j.e, 0, D / 16, &x[..k], &y[..k]),
+        }
+    })
+}
 /// One expert over up to 64 tokens: its weights expanded to int8, then gate and up, SiLU, down.
+#[cfg(target_arch = "aarch64")]
 unsafe fn expert_batch(sme: bool, m: &Moe, b: &Buf, j: &Job, tok: impl Fn(u32) -> usize) {
     const A: usize = 64 * D;
     const S5: usize = segs(512);
@@ -1203,19 +1237,13 @@ fn ngram(th: &Th, md: &Model, b: &Buf, st: &State, pos0: usize, n: usize, lp: &m
             rms(h.add(s), k.add(s), g.nc.as_ptr().add(s), D);
         }
     });
-    let zero = [0f32; 4];
     th.each(n, |t| unsafe {
         let (p, r, k) = (pos0 + t, b.res.at(t * D4), b.key.at(t * D4));
-        for c in (0..D4).step_by(4) {
-            let mut a = vdupq_n_f32(0.0);
-            for j in 0..4 {
-                let back = (3 - j) * 3;
-                let x = if back <= p { st.ng.at((p - back) % RING * D4 + c) as *const f32 } else { zero.as_ptr() };
-                a = vfmaq_f32(a, vld1q_f32(x), vld1q_f32(g.conv.as_ptr().add(j * D4 + c)));
-            }
-            let y = vaddq_f32(vld1q_f32(k.add(c)), vmulq_f32(a, sig4(a)));
-            vst1q_f32(r.add(c), vaddq_f32(vld1q_f32(r.add(c)), y));
-        }
+        let x = std::array::from_fn(|j| {
+            let back = (3 - j) * 3;
+            if back <= p { st.ng.at((p - back) % RING * D4) as *const f32 } else { std::ptr::null() }
+        });
+        ngram_add(r, k, x, g.conv.as_ptr(), D4);
     });
     lp.lap(10);
 }
@@ -1378,13 +1406,7 @@ pub fn draft(
     let Some(seen) = seen else { return (0, 0.0) };
     let l = unsafe { b.dl.sl(0, DRAFT + seen.panels.len() * 16) };
     let (i, mx) = l.iter().enumerate().fold((0, f32::MIN), |m, (i, &x)| if x > m.1 { (i, x) } else { m });
-    let sum: f32 = unsafe {
-        let mut s = vdupq_n_f32(0.0);
-        for c in l.chunks_exact(4) {
-            s = vaddq_f32(s, exp4(vsubq_f32(vld1q_f32(c.as_ptr()), vdupq_n_f32(mx))));
-        }
-        vaddvq_f32(s)
-    };
+    let sum = unsafe { sum_exp(l, mx) };
     let id = if i < DRAFT { i as u32 } else { seen.panels[(i - DRAFT) / 16] * 16 + (i % 16) as u32 };
     (id, 1.0 / sum)
 }

@@ -1,0 +1,28 @@
+# Settings of the engine on Linux, made for a server with 32 GB that runs other programs too.
+# Change a number, save, stop the engine and start it again. A line that starts with # is a comment.
+
+# The longest chat, in tokens: any number from 2048 to 262144 (256k). A longer one needs more memory as a chat fills it.
+ctx = 32k
+
+# The address: http://127.0.0.1:<port>
+port = 8190
+
+# Who may connect: 127.0.0.1 is this machine only, 0.0.0.0 every machine that can reach it. The second one needs a key: a file with
+# the API key(s) in it, one a line. Keep that file out of the repository.
+host = 127.0.0.1
+# key = /home/me/a16-key
+
+# Seconds without a request until the model leaves memory (it loads again by itself, in about 20 s). 0: never.
+idle = 600
+
+# The most tokens a picture may take (64 to 4096). More shows finer detail and takes longer.
+most = 1024
+
+# Pictures: remove the # from the next line to turn them off.
+# mmproj = off
+
+# Tokens guessed ahead when writing, 0 to 3.
+drafts = 3
+
+# Tokens read at once (256 to 4096). More reads up to 3% faster, but a stopped request holds up the next one for longer.
+block = 256
