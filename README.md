@@ -1,7 +1,7 @@
 # a16-llm-engine
 
-An LLM inference engine written from scratch in Rust for exactly **one model on one machine**: Qwen4-35B-A3B at Q4, on
-an ASUS Zenbook A16 (Snapdragon X2 Elite Extreme, 48 GB). It runs on the CPU only and has no dependencies. A chat page and
+An LLM inference engine written from scratch in Rust for exactly **one model**: Qwen4-35B-A3B at Q4, on
+an ASUS Zenbook A16 (Snapdragon X2 Elite Extreme, 48 GB), and since on [a Linux server](#on-a-linux-server-x86-64-with-avx2) too. It runs on the CPU only and has no dependencies. A chat page and
 an OpenAI-style API are built in, and both take pictures.
 
 ## Speed

@@ -2,7 +2,7 @@
 
 ## Last Updated
 
-Date: 2026-12-13
+Date: 2026-12-14
 Agent: Claude Code (Opus 5.5)
 
 ## Current State
@@ -10,8 +10,8 @@ Agent: Claude Code (Opus 5.5)
 The engine, server and chat page work, with pictures, a tested 128k context, and streamed tool calls for agents' apps. The three
 engines have been compared in two short rounds.
 
-On branch `wvx` the same engine also runs on an x86-64 Linux server, behind a launcher, and is in daily use there. The branch is pushed, not
-merged into `main`.
+The same engine also runs on an x86-64 Linux server, behind a launcher, and is in use there. Branch `wvx` was merged into `main` on
+2026-12-14: one code base, and the build picks the processor's kernels.
 
 ## Recently Completed
 
@@ -19,7 +19,7 @@ merged into `main`.
   server it runs at boot as the user service `a16` on port 8090, in place of a llama.cpp one (`llama-switcher`, disabled, its files kept).
   Its settings there are in a file of their own outside the repository (64k context, 600 s).
 - A client that leaves without having asked for a stream is noticed now (`serve::gone`).
-- Branch `wvx` (not merged): the x86-64 Linux version, for a Ryzen 5 6600H server. About twice llama.cpp's speed there. See README,
+- Branch `wvx` (merged): the x86-64 Linux version, for a Ryzen 5 6600H server. About twice llama.cpp's speed there. See README,
   FINDINGS ("The x86 version") and PROJECT.
 - Branch `long-chats`: choosing attention's pools no longer slows long chats (reading +6 to 10%, writing +15 to 20% at 100k tokens, the
   same bits). Figures in FINDINGS. `settings.txt` names 192k and 256k; the default stays 128k.
@@ -130,8 +130,7 @@ Earlier in the same session, with the same engine code:
 
 ## Next Steps
 
-0. Merge `wvx` into `main` if the owner wants it: the Zenbook's results are the same bits (see the verification below its name). Then, on the
-   server: a reboot, a chat that fills 64k (watch the free memory: 4.3 GB with the model loaded), and experts at the memory's speed
+0. On the server: a reboot, a chat that fills 64k (watch the free memory: 4.3 GB with the model loaded), and experts at the memory's speed
    (FINDINGS, ideas).
 1. Other quantizations only if the owner wants them. Unsloth's UD-Q4_K_M (the original weights, 35.2 GB, 4.99 bits a weight against
    5.47 here) needs IQ4_NL for the n-gram table, IQ4_XS experts, and Q5_K and BF16 dense tensors.
