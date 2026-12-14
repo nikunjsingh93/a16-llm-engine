@@ -241,19 +241,25 @@ memory holds as many as fit (11.6 GB, about half). Everything below was measured
 - **Short passes** (writing): the processor does the experts, the card those it has. Its kernels form the same integer sums and round the same way as
   `x86/kern.rs`, so what happens to be on the card changes no bit. `A16_HOT=0` turns this off to check it.
 - **Keys and values** lie by position. Those that find no room on the card stay in the computer's memory, and unused ones lend their place to experts. So a
-  64k or 128k context costs an ordinary chat next to nothing (28.8 against 30.3); a full one writes at 15.
+  64k or 128k context costs an ordinary chat next to nothing (28.8 against 30.3).
 - **The experts to drop**: counting use with a long memory alone kept old favourites and fetched 118 MB a pass. Two scores, one that halves every
   10 passes, brought it to about 42 (by a simulation on recorded traces). An expert on the card is the first to leave the computer's memory.
 - **Memory is the limit** for writing: 36 GB/s with 4 threads, 37 with 6. More threads only heat.
 - **Heat**: at full clock the processor jumps past 95 C within a fraction of a second, too fast for a program that looks and rests. With the lower clock the
   hottest was 83 C in all the server's tests. Without it, `heat=` is all there is, and that has not been tested at length.
 - **The tower on the card** differs from the processor's by 0.25% (f32 against f16 in places). The weights are read two blocks ahead.
+- **The laptop's power limit** explains most of what looked like long chats being slow. When a sensor on the board nears 75 C, the firmware lowers the processor's
+  long-term limit (`/sys/class/powercap/intel-rapl-mmio:0/constraint_0_power_limit_uw`) from 35 to 15 and then 5 W, and leaves it there after cooling. At 5 W the
+  clock falls to 1.1 GHz: the same text was written at 15.5 tokens a second, against 28.8. Switching `platform_profile` off and on brings it back;
+  `tools/thinkpad` has a timer that does so once the laptop is cool. Look at this limit before any measurement there.
+- **Keys in the computer's memory**: the card read them 16 bytes at a time. With 128 (`keyf`) a one-token pass at 59k went from 54 to 52 ms, a four-token one from
+  136 to 128, with the same bits. With the limit at 15 W or more, 59k tokens of context write at 23 to 25, not the 15 measured first.
 - **A trap**: the engine is a process of the launcher's, and once outlived it. Two models then filled the memory, and Linux ended one. Now the engine
   follows its launcher (`launcher=`), and refuses to start with less than 5 GB free.
 
 ## Ideas not tried
 
-- The NVIDIA version: a long reply in a nearly full context (15 tokens a second), where the older keys and values are reached through the bus.
+- The NVIDIA version: keeping the pools picked lately on the card in long chats. Little is left to gain: about 3 ms of a 52 ms pass.
 
 - The x86 version: experts in the order they lie in memory, to come closer to the memory's speed when writing.
 

@@ -108,7 +108,7 @@ processor held to about 3 GHz against heat:
 | Writing, through the server | 7–14 | **20–26** |
 | A 1024 x 960 picture | not measured | 4.7 s |
 
-(llama.cpp ran another Q4 file of the same model, and not the same prompts.) A 58,661-token chat was read at 285 and answered at 15, and all five notes hidden in it were found.
+(llama.cpp ran another Q4 file of the same model, and not the same prompts.) A 58,661-token chat was read at 285, and all five notes hidden in it were found; with 59,000 tokens it writes at 23 to 25.
 Accuracy: KL 0.089 and 0.082, as on the other machines.
 
 It is built and started as on the server; `start.sh` sees the card and uses [settings-nvidia.txt](settings-nvidia.txt) (64k context). Needed: NVIDIA's
@@ -121,6 +121,9 @@ can react, so a lower clock is the better cure, and costs little speed because t
 ```bash
 echo 60 | sudo tee /sys/devices/system/cpu/intel_pstate/max_perf_pct     # until the next restart
 ```
+
+This ThinkPad's firmware also lowers the processor to 5 W when the board gets hot, and forgets to undo it, which halves the writing speed. `tools/thinkpad` holds a small
+systemd timer that has the limit set anew once the laptop has cooled.
 
 ## What you need
 

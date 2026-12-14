@@ -18,6 +18,9 @@ service `a16`, in place of a llama.cpp launcher (`models-launcher`, disabled), w
 
 ## Recently Completed
 
+- With an NVIDIA card, keys in the computer's memory are fetched 128 bytes at a time (`keyf`), the same bits; and the cause of the slow long chats on the P1, its
+  firmware's power limit (FINDINGS). `accuracy.sh` there: the same figures. Installed on the P1, with a 92k context (not filled: 59k was) and `tools/thinkpad`'s timer.
+
 - The NVIDIA version (`src/gpu`): reading 320 to 355 tokens a second, writing 20 to 26 through the server, 64k context, pictures in 4.7 s. See README,
   FINDINGS ("The NVIDIA version") and PROJECT. Two changes reach all machines: a client that leaves is noticed within 0.25 s (`serve::next`), and
   a stopped read no longer waits for the rest's n-gram rows.

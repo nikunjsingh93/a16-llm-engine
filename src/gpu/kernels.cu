@@ -304,9 +304,10 @@ DV int place(const int *sel, int t, int pos0, int i) {
     i -= np * 4; return i < p % 4 ? p / 4 * 4 + i : -1;
 }
 #define B4(w, k) ((float)((w) << (24 - 8 * (k)) >> 24))
-// the 8 queries of a key head against 256 positions (a part), and each one's largest score
-G void keys(const float *R_ big, const i8 *R_ K, const i8 *R_ K2, const float *R_ ks, const int *R_ sel, float *R_ W, float *R_ M, int pos0, int cap, int cc, int parts) {
-    __shared__ float4 Q[256][2]; __shared__ float sh[8][8];
+// the 8 queries of a key head against 256 positions (a part), and each one's largest score. FAR: for keys that lie in the
+// computer's memory. A warp fetches 128 bytes of one position at a time then: 16 at a time, as the sums want them, take far longer.
+template <int FAR> DV void keyt(const float *R_ big, const i8 *R_ K, const i8 *R_ K2, const float *R_ ks, const int *R_ sel, float *R_ W, float *R_ M, int pos0, int cap, int cc, int parts) {
+    __shared__ float4 Q[256][2]; __shared__ float sh[8][8]; __shared__ int at[FAR ? 256 : 1]; __shared__ int4 far[FAR ? 256 : 1][8];
     const int t = blockIdx.x, kh = blockIdx.y % 2, pt = blockIdx.y / 2, id = threadIdx.x;
     const float *q = big + (size_t)t * BA + kh * 4096;
     FOR(i, 2) Q[id][i] = make_float4(q[i * 4 * 512 + id], q[(i * 4 + 1) * 512 + id], q[(i * 4 + 2) * 512 + id], q[(i * 4 + 3) * 512 + id]);
@@ -314,15 +315,24 @@ G void keys(const float *R_ big, const i8 *R_ K, const i8 *R_ K2, const float *R
     const int p = place(sel, t, pos0, pt * 256 + id); const size_t o = ((size_t)t * 2 + kh) * parts + pt;
     float4 a[2]; FOR(i, 2) a[i] = make_float4(0, 0, 0, 0);
     float v[8]; FOR(i, 8) v[i] = -1e30f;
-    if (p >= 0) {
+    if (FAR) { at[id] = p; __syncthreads(); }
+    for (int c0 = 0; c0 < 16; c0 += 8) {
+        if (FAR) {
+            __syncthreads();
+            for (int i = id / 32; i < 256; i += 8) if (at[i] >= 0) ((int *)far[i])[id % 32] = ((const int *)KV_AT(K, K2, kh, at[i]))[c0 * 4 + id % 32];
+            __syncthreads();
+        }
+        if (p < 0) continue;
         const int4 *k = (const int4 *)KV_AT(K, K2, kh, p);
-        for (int c = 0; c < 16; c++) {
-            const int4 w = k[c]; const int z[4] = {w.x, w.y, w.z, w.w};
+        for (int c = c0; c < c0 + 8; c++) {
+            const int4 w = FAR ? far[id][c - c0] : k[c]; const int z[4] = {w.x, w.y, w.z, w.w};
             FOR(j, 4) FOR(b, 4) {
                 const float x = B4(z[j], b);
                 FOR(i, 2) { float4 y = Q[c * 16 + j * 4 + b][i]; a[i].x += x * y.x; a[i].y += x * y.y; a[i].z += x * y.z; a[i].w += x * y.w; }
             }
         }
+    }
+    if (p >= 0) {
         const float s = ks[(size_t)kh * cap + p];
         FOR(i, 2) { v[i * 4] = a[i].x * s; v[i * 4 + 1] = a[i].y * s; v[i * 4 + 2] = a[i].z * s; v[i * 4 + 3] = a[i].w * s; }
     }
@@ -330,6 +340,8 @@ G void keys(const float *R_ big, const i8 *R_ K, const i8 *R_ K2, const float *R
     fold<8, 0, 8>(v, sh);
     if (id < 8) M[o * 8 + id] = v[id];
 }
+G void keys(const float *R_ big, const i8 *R_ K, const i8 *R_ K2, const float *R_ ks, const int *R_ sel, float *R_ W, float *R_ M, int pos0, int cap, int cc, int parts) { keyt<0>(big, K, K2, ks, sel, W, M, pos0, cap, cc, parts); }
+G void keyf(const float *R_ big, const i8 *R_ K, const i8 *R_ K2, const float *R_ ks, const int *R_ sel, float *R_ W, float *R_ M, int pos0, int cap, int cc, int parts) { keyt<1>(big, K, K2, ks, sel, W, M, pos0, cap, cc, parts); }
 // a part's sums: the weights (not yet divided by their sum), and the values times them
 G void vals(const i8 *R_ V, const i8 *R_ V2, const float *R_ vs, const int *R_ sel, const float *R_ W, const float *R_ M, float *R_ PO, float *R_ PS, int pos0, int cap, int cc, int parts) {
     __shared__ float ev[256][8], sh[8][8]; __shared__ int at[256];

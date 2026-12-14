@@ -1,0 +1,9 @@
+[Unit]
+Description=Look at the processor's power limit every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=1min
+
+[Install]
+WantedBy=timers.target

@@ -300,6 +300,7 @@ impl Card {
         if p1 > p0 { cu.go("pool", p1 - p0, 1, 128, &[ir, ikn, self.cp + ((p0 - pl0) * 64 * F) as u64, ip, p0 as u64]); }
         self.lap(b, 13);
         if fill { return; }
+        let far = k2;
         let (k2, v2) = (self.close_by(k2, 0, pos + n, n), self.close_by(v2, 1, pos + n, n));
         let (q2, s2) = self.qa.two.unwrap();
         for t0 in (0..n).step_by(TB) {
@@ -312,7 +313,8 @@ impl Card {
             }
             self.lap(b, 14);
             let parts = (most.min(TOP) * POOL + POOL - 1).min(p + m).div_ceil(256);
-            cu.go("keys", m, 2 * parts, 256, &[big, k, k2, ks, self.sel, self.w, self.m, p as u64, cap, cc, parts as u64]);
+            let keys = if k2 == far && p + m > self.cc { "keyf" } else { "keys" };
+            cu.go(keys, m, 2 * parts, 256, &[big, k, k2, ks, self.sel, self.w, self.m, p as u64, cap, cc, parts as u64]);
             cu.go("vals", m, 2 * parts, 256, &[v, v2, vs, self.sel, self.w, self.m, self.po, self.ps, p as u64, cap, cc, parts as u64]);
             let o = |x: u64, n: usize| x + (t0 * n) as u64;
             cu.go("atto", m, 8, 256, &[self.po, self.ps, big, o(self.qa.q, 2 * D), o(self.qa.s, 8 * F), o(q2, 2 * D), o(s2, 8 * F), parts as u64]);

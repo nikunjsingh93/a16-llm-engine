@@ -1,0 +1,6 @@
+[Unit]
+Description=Restore the processor's power limit once the laptop has cooled
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/power-limit-reset

@@ -1,0 +1,13 @@
+#!/bin/bash
+# The firmware of a ThinkPad P1 Gen 3 lowers the processor's power limit to 5 W when a sensor on the board gets hot, and leaves
+# it there after the laptop has cooled. This looks every minute, and only when every sensor is cool again, has the firmware
+# set its limits anew, by switching the power profile off and on. It never writes a limit itself.
+L=/sys/class/powercap/intel-rapl-mmio:0/constraint_0_power_limit_uw; P=/sys/firmware/acpi/platform_profile
+[ "$(cat $L)" -lt 15000000 ] || exit 0
+hot=0; n=0
+for z in /sys/class/thermal/thermal_zone*; do case $(cat $z/type) in SEN*|x86_pkg_temp) t=$(cat $z/temp 2>/dev/null) || continue; n=$((n+1)); [ "$t" -gt $hot ] && hot=$t;; esac; done
+[ $n -gt 0 ] && [ $hot -lt 68000 ] || { echo "limit $(($(cat $L)/1000000)) W, still $((hot/1000)) C: waiting"; exit 0; }
+p=$(cat $P); o=balanced; [ "$p" = balanced ] && o=performance
+[ "$1" = --dry ] && { echo "would switch $p -> $o -> $p at $((hot/1000)) C"; exit 0; }
+echo $o > $P; sleep 3; echo "$p" > $P; sleep 1
+echo "cooled to $((hot/1000)) C: limit is $(($(cat $L)/1000000)) W again"
