@@ -11,7 +11,8 @@ The engine, server and chat page work, with pictures, a tested 128k context, and
 engines have been compared in two short rounds.
 
 The same engine also runs on an x86-64 Linux server, behind a launcher, and is in use there. Branch `wvx` was merged into `main` on
-2026-12-14: one code base, and the build picks the processor's kernels.
+2026-12-14: one code base, and the build picks the processor's kernels. Since the same day the graphics chip in that server's processor helps
+reading (branch `radeon`, merged).
 
 The version for Linux laptops with a 4 GB NVIDIA card is in `main` too (merged 2026-12-14). On the owner's ThinkPad P1 it runs at boot as the user
 service `a16`, in place of a llama.cpp launcher (`models-launcher`, disabled), with its settings in a file outside the repository.
@@ -49,6 +50,9 @@ service `a16`, in place of a llama.cpp launcher (`models-launcher`, disabled), w
 
 ## Files Changed
 
+For the server's Radeon. New: `src/radeon/*`, `scripts/spv.sh`, `tools/radeontest`. Changed: `src/kern.rs`, `load.rs`, `main.rs`, `model.rs`, `settings-linux.txt`,
+`.gitattributes`.
+
 For the NVIDIA version. New: `src/gpu/*`, `src/nogpu.rs`, `build.rs`, `scripts/ptx.sh`, `settings-nvidia.txt`, `tools/cardtest`. Changed: `src/kern.rs`,
 `load.rs`, `model.rs`, `run.rs`, `pool.rs`, `sys.rs`, `linux.rs`, `vision.rs`, `serve.rs`, `gate.rs`, `main.rs`, `x86/kern.rs`, `start.sh`.
 
@@ -69,6 +73,13 @@ None. Branch `npu` is finished as a trial and not meant to be merged as it is.
 
 No known bugs. Not tested: battery power, other Qwen4-35B-A3B files, many clients at once. Accuracy on text is slightly below
 ToRc's (KL 0.096 against 0.079 on short text, 0.086 against 0.064 past position 3,000).
+
+## Verification, the server's Radeon (2026-12-14)
+
+- `cargo test --release` there: 12 pass, `same_bits` among them. The chip on and off: the same 600 rows of logits, 4 a pass; 3 and 4 a pass alike; the same 300 tokens
+  written as `main` before. `accuracy.sh` itself was not run: equal bits mean its figures stand.
+- 24,000 tokens read in a row: 82 C. `heat=72`: 72 C. Through the server 16k tokens at 142 a second, 53k at 135.
+- The first try with all experts in the driver's memory froze the machine, which had to be restarted (FINDINGS). The service came back by itself after that.
 
 ## Verification, NVIDIA version (2026-12-14)
 
@@ -97,7 +108,7 @@ On the Zenbook, new build against the one before: the same bits (logits of 600 t
 2 to 3%. `cargo test --release`: 7 pass. `api.py` through the launcher: right.
 Not run again there: the long text of `accuracy.sh`, the other server scripts.
 
-Not tested on the server: a reboot (the service is enabled), its chat page in a browser, hours of use.
+Not tested on the server: its chat page in a browser, hours of use. (A restart was, on 2026-12-14.)
 
 ## Verification, long chats (2026-12-13)
 
@@ -159,9 +170,8 @@ Earlier in the same session, with the same engine code:
 ## Next Steps
 
 - The NVIDIA version: try the second laptop (same card, 32 GB): build, `./start.sh`, `accuracy.sh`, then speed and heat. Nothing should need a change.
-  On the P1, the lower clock must be set again after a restart unless the owner made it permanent.
-0. On the server: a reboot, a chat that fills 64k (watch the free memory: 4.3 GB with the model loaded), and experts at the memory's speed
-   (FINDINGS, ideas).
+  On the P1 the owner made the lower clock permanent. It runs the build from before the server's Radeon: when it is updated, run `accuracy.sh` there first.
+0. On the server: a chat that fills 64k (53k left 2.4 GB free), and, only if the owner wants it, a higher `ttm.pages_limit` (FINDINGS, ideas).
 1. Other quantizations only if the owner wants them. Unsloth's UD-Q4_K_M (the original weights, 35.2 GB, 4.99 bits a weight against
    5.47 here) needs IQ4_NL for the n-gram table, IQ4_XS experts, and Q5_K and BF16 dense tensors.
 2. If better numbers are wanted: `scripts/compare.sh` without QUICK (over an hour, AC power, nothing else running). ToRc needs the
