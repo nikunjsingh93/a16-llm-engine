@@ -7,13 +7,38 @@ use std::sync::atomic::{AtomicUsize, Ordering::*};
 /// Cores in the order threads take them: one owner of each cluster's matrix unit first, then the clusters in turn.
 #[cfg(target_arch = "aarch64")]
 const CORES: [usize; 18] = [6, 12, 0, 7, 13, 1, 8, 14, 2, 9, 15, 3, 10, 16, 4, 11, 17, 5];
-/// (Ryzen 5 6600H: the six cores, then each one's second thread)
+#[cfg(target_arch = "aarch64")]
+fn cores() -> &'static [usize] { &CORES }
+/// The cores, then each one's second thread, as Linux numbers them.
 #[cfg(target_arch = "x86_64")]
-const CORES: [usize; 12] = [0, 2, 4, 6, 8, 10, 1, 3, 5, 7, 9, 11];
-/// The most threads there are, and how many read and how many write unless told otherwise.
-pub const ALL: usize = CORES.len();
-pub const PT: usize = if cfg!(target_arch = "aarch64") { ALL } else { 6 };
-pub const DT: usize = if cfg!(target_arch = "aarch64") { 12 } else { 6 };
+fn cores() -> &'static [usize] {
+    static C: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+    C.get_or_init(|| {
+        let n = std::thread::available_parallelism().map_or(1, |n| n.get());
+        // (the first thread of its core is the first in the list of those that share it)
+        let first = |i: usize| std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{i}/topology/thread_siblings_list")).ok()
+            .and_then(|s| s.trim().split(['-', ',']).next()?.parse::<usize>().ok()).unwrap_or(i);
+        let (a, b): (Vec<usize>, Vec<usize>) = (0..n).partition(|&i| first(i) == i);
+        FIRST.store(a.len(), Relaxed);
+        [a, b].concat()
+    })
+}
+#[cfg(target_arch = "x86_64")]
+static FIRST: AtomicUsize = AtomicUsize::new(0);
+/// The most threads there are.
+pub fn all() -> usize { cores().len() }
+/// How many read and how many write unless told otherwise: on x86 one a core.
+#[cfg(target_arch = "aarch64")]
+pub fn usual() -> (usize, usize) { (all(), 12) }
+#[cfg(target_arch = "x86_64")]
+pub fn usual() -> (usize, usize) { let n = (cores().len(), FIRST.load(Relaxed)).1; (n, n) }
+/// The cores' second threads, as a mask (all threads if there are none).
+#[cfg(target_arch = "x86_64")]
+pub fn second() -> u64 {
+    let c = cores();
+    let b = &c[FIRST.load(Relaxed)..];
+    (if b.is_empty() { c } else { b }).iter().filter(|&&i| i < 64).fold(0, |m, i| m | 1 << i)
+}
 #[repr(align(128))]
 struct Pad<T>(T);
 struct Sh {
@@ -55,11 +80,11 @@ impl Th<'_> {
 impl Pool {
     pub fn new(n: usize) -> Pool {
         let s = Arc::new(Sh { job: (0..n).map(|_| Pad(AtomicUsize::new(0))).collect(), f: Pad(Cell::new(None)), arrived: Pad(AtomicUsize::new(0)), epoch: Pad(AtomicUsize::new(0)), next: Pad(AtomicUsize::new(0)), done: Pad(AtomicUsize::new(0)) });
-        crate::sys::pin(CORES[0]);
+        crate::sys::pin(cores()[0]);
         let th = (1..n).map(|id| {
             let s = s.clone();
             std::thread::Builder::new().stack_size(8 << 20).spawn(move || {
-                crate::sys::pin(CORES[id]);
+                crate::sys::pin(cores()[id]);
                 let mut seen = 0;
                 loop {
                     let t = std::time::Instant::now();

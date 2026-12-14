@@ -41,14 +41,20 @@ impl Drop for Busy<'_> {
         self.0.busy.fetch_sub(1, AcqRel);
     }
 }
-/// What the engine needs free to load and run a long chat.
-const NEED_GB: f64 = 26.0;
+/// What the engine needs free to load and run a long chat: without a graphics card, and with one.
+const NEED_GB: [f64; 2] = [26.0, 9.0];
 fn free_gb() -> Option<f64> {
     let t = std::fs::read_to_string("/proc/meminfo").ok()?;
     let l = t.lines().find(|l| l.starts_with("MemAvailable"))?;
     Some(l.split_whitespace().nth(1)?.parse::<f64>().ok()? / (1 << 20) as f64)
 }
 impl Gate {
+    /// Whether the engine will use a graphics card, or why not. (Asked in a program of its own: having a card open takes
+    /// some of its memory.)
+    fn card(&self) -> Result<(), String> {
+        let o = Command::new(std::env::current_exe().unwrap()).arg("card").args(&self.c.args[2..]).output().map_err(|e| e.to_string())?;
+        if o.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&o.stderr).trim().to_string()) }
+    }
     /// The engine's port, once it answers there.
     fn up(&self) -> Result<(u16, Busy<'_>), String> {
         let mut k = self.kid.lock().unwrap();
@@ -62,14 +68,17 @@ impl Gate {
             }
         }
         if k.is_none() {
-            if let Some(g) = free_gb().filter(|&g| g < NEED_GB) {
-                return Err(format!("the model needs {NEED_GB} GB of free memory to load, and {g:.1} GB are free: close another program that holds a lot (another model?) and try again"));
+            let card = self.card();
+            let need = NEED_GB[card.is_ok() as usize];
+            if let Some(g) = free_gb().filter(|&g| g < need) {
+                let why = card.err().filter(|e| !e.is_empty()).map_or(String::new(), |e| format!("{e}; without the card, "));
+                return Err(format!("{why}the model needs {need} GB of free memory to load, and {g:.1} GB are free: close another program that holds a lot (another model?) and try again"));
             }
             let t = Instant::now();
             // a port the system says is free
             let port = TcpListener::bind(("127.0.0.1", 0)).and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let c = Command::new(exe).args(&self.c.args).arg(format!("port={port}")).spawn();
+            let c = Command::new(exe).args(&self.c.args).arg(format!("port={port}")).arg(format!("launcher={}", std::process::id())).spawn();
             let mut c = c.map_err(|e| format!("the engine did not start: {e}"))?;
             println!("loading the model");
             while TcpStream::connect(("127.0.0.1", port)).is_err() {

@@ -13,7 +13,13 @@ engines have been compared in two short rounds.
 The same engine also runs on an x86-64 Linux server, behind a launcher, and is in use there. Branch `wvx` was merged into `main` on
 2026-12-14: one code base, and the build picks the processor's kernels.
 
+Branch `cuda` adds a version for Linux laptops with a 4 GB NVIDIA card, finished and tested on a ThinkPad P1 with 16 GB.
+
 ## Recently Completed
+
+- The NVIDIA version (`src/gpu`): reading 320 to 355 tokens a second, writing 20 to 26 through the server, 64k context, pictures in 4.7 s. See README,
+  FINDINGS ("The NVIDIA version") and PROJECT. Two changes reach all machines: a client that leaves is noticed within 0.25 s (`serve::next`), and
+  a stopped read no longer waits for the rest's n-gram rows.
 
 - The launcher (`src/gate.rs`, `a16 gate`): loads the model on demand, ends the engine when idle, API keys for other machines. On the owner's
   server it runs at boot as the user service `a16` on port 8090, in place of a llama.cpp one (`llama-switcher`, disabled, its files kept).
@@ -35,6 +41,9 @@ The same engine also runs on an x86-64 Linux server, behind a launcher, and is i
 
 ## Files Changed
 
+For the NVIDIA version. New: `src/gpu/*`, `src/nogpu.rs`, `build.rs`, `scripts/ptx.sh`, `settings-nvidia.txt`, `tools/cardtest`. Changed: `src/kern.rs`,
+`load.rs`, `model.rs`, `run.rs`, `pool.rs`, `sys.rs`, `linux.rs`, `vision.rs`, `serve.rs`, `gate.rs`, `main.rs`, `x86/kern.rs`, `start.sh`.
+
 For the Linux version. New: `src/arm/*` (the old kernels, moved), `src/x86/*`, `src/linux.rs`, `src/gate.rs`, `start.sh`, `settings-linux.txt`. Changed:
 `src/kern.rs`, `attn.rs`, `delta.rs`, `vision.rs` (shared parts only), `model.rs` (its NEON loops are kernels now; `expert_batch` for x86), `pool.rs`,
 `run.rs`, `load.rs`, `gguf.rs` (`done`), `main.rs` (`kern` for x86), `serve.rs`, `sys.rs`, `scripts/common.sh`.
@@ -52,6 +61,17 @@ None. Branch `npu` is finished as a trial and not meant to be merged as it is.
 
 No known bugs. Not tested: battery power, other Qwen4-35B-A3B files, many clients at once. Accuracy on text is slightly below
 ToRc's (KL 0.096 against 0.079 on short text, 0.086 against 0.064 past position 3,000).
+
+## Verification, NVIDIA version (2026-12-14)
+
+On the ThinkPad P1, its processor held to 60% of its top clock:
+- `accuracy.sh`: KL 0.0886 and 0.0822, top-1 519 and 515 of 600, the same bits for 1, 3 and 4 a pass, one hash for drafts 0, 1 and 3.
+- The server: `api.py`, `longchat.py`, `agent.py`, `pictures.py`, `writing.py` right. A chat of 58,661 tokens: five of five notes, a right follow-up.
+- Unloading when idle gives back all memory (14.3 GB free, the card empty); the launcher killed: its engine ends within a second.
+- Hottest 83 C, least free memory 1.2 GB. Not tested: the full clock with `heat=` alone, hours of use, a restart, the chat page in a browser.
+
+The other machines, against `main`: the Zenbook and the Ryzen server give the same bits (logits of 600 rows, a 4k prompt, 300 tokens written) at the same speed;
+`cargo test --release` passes on both; on the Zenbook `accuracy.sh`, `api.py` and `longchat.py` too. The server there runs the old build still.
 
 ## Verification, Linux version (2026-12-13)
 
@@ -130,6 +150,8 @@ Earlier in the same session, with the same engine code:
 
 ## Next Steps
 
+- The NVIDIA version: try the second laptop (same card, 32 GB): build, `./start.sh`, `accuracy.sh`, then speed and heat. Nothing should need a change.
+  Replacing the P1's present launcher, and a lower clock that lasts past a restart, are the owner's to decide.
 0. On the server: a reboot, a chat that fills 64k (watch the free memory: 4.3 GB with the model loaded), and experts at the memory's speed
    (FINDINGS, ideas).
 1. Other quantizations only if the owner wants them. Unsloth's UD-Q4_K_M (the original weights, 35.2 GB, 4.99 bits a weight against

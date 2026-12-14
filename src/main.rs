@@ -4,6 +4,8 @@ mod chat;
 mod delta;
 mod gate;
 mod gguf;
+#[cfg(gpu)]
+mod gpu;
 mod image;
 mod json;
 mod kern;
@@ -58,13 +60,15 @@ fn settings(text: &str) -> Result<Vec<(String, String)>, String> {
             "drafts" => 0..=3,
             "most" => 64..=4096,
             "block" => 256..=4096,
-            "pt" | "dt" => 1..=pool::ALL,
+            "pt" | "dt" => 1..=pool::all(),
             "idle" => 0..=86400,
-            "mmproj" | "host" | "key" => {
+            "ram" => 0..=1024,
+            "heat" => 0..=110,
+            "mmproj" | "host" | "key" | "card" => {
                 o.push((k, v.to_string()));
                 continue;
             }
-            _ => return Err(bad("no such setting (ctx, port, mmproj, most, drafts, block, pt, dt, host, key, idle)")),
+            _ => return Err(bad("no such setting (ctx, port, mmproj, most, drafts, block, pt, dt, host, key, idle, card, ram, heat)")),
         };
         if !number(v).is_some_and(|n| within.contains(&n)) {
             return Err(bad(&format!("this takes a number from {} to {}", within.start(), within.end())));
@@ -86,11 +90,31 @@ mod tests {
         }
     }
 }
+/// What a pass takes: with a graphics card the processor has half the work, and 4 threads heat a laptop less than all.
+fn conf() -> run::Conf {
+    let (mut pt, mut dt) = pool::usual();
+    #[allow(unused_mut)]
+    let mut block = num("block", 2048);
+    #[cfg(gpu)]
+    if gpu::cuda::cu().is_some() {
+        (pt, dt) = (pt.min(4), dt.min(4));
+        gpu::heat::watch(num("heat", 94));
+        // (longer passes take memory of the card that chats need)
+        block = block.min(2048);
+    }
+    let gb = arg("ram").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+    (pt, dt) = (num("pt", pt), num("dt", dt));
+    run::Conf { pt, dt, block, drafts: num("drafts", 3), room: (gb * 1e9) as usize }
+}
 fn prof(b: &Buf, n: usize) {
     let t: Vec<_> =
         b.prof.iter().map(|p| p.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e3 / n as f64).collect();
     let s: Vec<_> = PROF.iter().zip(&t).map(|(n, t)| format!("{n} {t:.0}")).collect();
     println!("  us/token: {}  total {:.0}", s.join(", "), t.iter().sum::<f64>());
+    #[cfg(gpu)]
+    if let Some(c) = gpu::cuda::cu() {
+        c.tell();
+    }
 }
 fn top(l: &[f32]) -> u32 {
     l.iter().enumerate().fold((0, f32::MIN), |m, (i, &x)| if x > m.1 { (i, x) } else { m }).0 as u32
@@ -119,16 +143,31 @@ fn eye_file(model: &std::path::Path) -> Option<std::path::PathBuf> {
 fn eye(model: &std::path::Path) -> Option<vision::Tower> {
     vision::Tower::open(&eye_file(model)?).map_err(|e| eprintln!("no pictures: {e}")).ok()
 }
+/// The card for `a16 see`, with memory of its own.
+#[cfg(gpu)]
+fn eye_alone(t: &vision::Tower, x: load::P<f32>, n: usize, cs: &[f32]) -> Option<Vec<f32>> {
+    static ROOM: std::sync::OnceLock<[(u64, usize); 2]> = std::sync::OnceLock::new();
+    let cu = gpu::cuda::cu()?;
+    cu.here();
+    let room = ROOM.get_or_init(|| [71 << 20, 119 << 20].map(|n| (cu.alloc(n), n)));
+    let v = gpu::eye::see(cu, *room, t, x, n, cs);
+    cu.tell();
+    v
+}
+#[cfg(not(gpu))]
+fn eye_alone(_: &vision::Tower, _: load::P<f32>, _: usize, _: &[f32]) -> Option<Vec<f32>> {
+    None
+}
 fn see() {
     vision::test();
     let t = vision::Tower::open(std::path::Path::new(&std::env::args().nth(2).unwrap())).unwrap();
     let p = image::decode(&std::fs::read(arg("image").unwrap()).unwrap()).unwrap();
     let (w, h) = vision::fit(p.w, p.h, num("most", 1024));
     println!("{} x {} read at {w} x {h}: {} tokens", p.w, p.h, w * h / vision::CELL / vision::CELL);
-    let (p, pool) = (p.resize(w, h), pool::Pool::new(pool::ALL));
+    let (p, pool) = (p.resize(w, h), pool::Pool::new(pool::all()));
     for _ in 0..num("rounds", 3) {
         let i = Instant::now();
-        let v = t.see(&pool, num("pt", pool::PT), &p);
+        let v = t.see(&pool, num("pt", pool::usual().0), &p, eye_alone);
         println!("{:.3} s", i.elapsed().as_secs_f64());
         if let Some(o) = arg("out") {
             std::fs::write(o, v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
@@ -201,17 +240,28 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("gate") {
         return gate();
     }
+    if std::env::args().nth(1).as_deref() == Some("card") {
+        read_settings();
+        #[cfg(gpu)]
+        gpu::cuda::look();
+        #[cfg(not(gpu))]
+        std::process::exit(1);
+    }
     let path = std::env::args().nth(2).expect("a16 run <first.gguf> tokens=<file>");
     if std::env::args().nth(1).as_deref() == Some("serve") {
         if num("follow", 0) == 1 {
             sys::follow_parent();
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(p) = arg("launcher").and_then(|p| p.parse().ok()) {
+            sys::follow(p);
         }
         read_settings();
         let p = path.clone();
         // the tokenizer needs no model: read beside it
         let tk = std::thread::spawn(move || tok::Tok::new(&gguf::Gguf::open(std::path::Path::new(&p))));
         let md: &'static Model = Box::leak(Box::new(Model::load(std::path::Path::new(&path))));
-        let c = run::Conf { pt: num("pt", pool::PT), dt: num("dt", pool::DT), block: num("block", 2048), drafts: num("drafts", 3) };
+        let c = conf();
         let eye = eye(std::path::Path::new(&path));
         let most = num("most", 1024).clamp(64, model::CELLS as usize);
         return serve::serve(md, &tk.join().unwrap(), c, num("ctx", 32768), num("port", 8190) as u16, eye, most);
@@ -222,36 +272,32 @@ fn main() {
     let raw = std::fs::read(arg("tokens").unwrap()).unwrap();
     let tk: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
     let n = num("n", tk.len()).min(tk.len());
-    let (block, dt, pt, gen_n) = (num("block", 2048), num("dt", pool::DT), num("pt", pool::PT), num("gen", 64));
-    let pool = pool::Pool::new(pool::ALL);
-    let mut st = State::new(n + gen_n + 64);
-    let b = Buf::new(block.max(8));
-    let l = |i: usize| unsafe { b.logits.sl(i * VOCAB, VOCAB) as &[f32] };
+    let c = conf();
+    let run::Conf { pt, dt, block, .. } = c;
+    let gen_n = num("gen", 64);
+    let mut r = run::Runner::new(md, num("ctx", n + gen_n + 64), c);
     if let Some(d) = arg("dump") {
         // the logits of the positions from `from` on, `step` (1 to 4) tokens a pass, after reading the rest in blocks
         use std::io::Write;
         let mut f = std::io::BufWriter::new(std::fs::File::create(d).unwrap());
         let (from, step) = (num("from", 0), num("step", 1));
-        st.toks = tk[..n].to_vec();
-        while st.pos < from {
-            let k = block.min(from - st.pos);
-            forward(&pool, pt, md, &mut st, &b, k, Want::None);
+        r.st.toks = tk[..n].to_vec();
+        while r.st.pos < from {
+            let k = block.min(from - r.st.pos);
+            r.forward(pt, k, Want::None);
         }
-        while st.pos < n {
-            let k = step.min(n - st.pos);
-            forward(&pool, if k <= SMALL { dt } else { pt }, md, &mut st, &b, k, if k <= SMALL { Want::All } else { Want::Last });
+        while r.st.pos < n {
+            let k = step.min(n - r.st.pos);
+            r.forward(if k <= SMALL { dt } else { pt }, k, if k <= SMALL { Want::All } else { Want::Last });
             for i in 0..if k <= SMALL { k } else { 1 } {
-                f.write_all(unsafe { std::slice::from_raw_parts(l(i).as_ptr() as *const u8, VOCAB * 4) }).unwrap();
+                f.write_all(unsafe { std::slice::from_raw_parts(r.logits(i).as_ptr() as *const u8, VOCAB * 4) }).unwrap();
             }
         }
         return;
     }
-    drop((b, st, pool));
-    let c = run::Conf { pt, dt, block, drafts: num("drafts", 3) };
-    let mut r = run::Runner::new(md, n + gen_n + 64, c);
     if arg("sizes").is_some() {
         for k in 1..=SMALL {
-            r.st.clear();
+            r.clear();
             r.read(&tk[..n - 160], |_| true);
             prof(&r.b, 1);
             r.st.toks.extend_from_slice(&tk[n - 160..n]);
@@ -261,8 +307,8 @@ fn main() {
                     prof(&r.b, 1);
                 }
                 r.st.spec = true;
-                forward(&r.pool, dt, md, &mut r.st, &r.b, k, Want::All);
-                commit(&r.pool, dt, md, &mut r.st, k, k);
+                r.forward(dt, k, Want::All);
+                r.commit(k, k);
             }
             println!("^^ passes of {k}:");
             prof(&r.b, 160 / k - 8);
@@ -270,7 +316,7 @@ fn main() {
         return;
     }
     for round in 0..num("rounds", 2) {
-        r.st.clear();
+        r.clear();
         let t = Instant::now();
         r.read(&tk[..n], |_| true);
         let e = t.elapsed().as_secs_f64();
@@ -278,6 +324,10 @@ fn main() {
         prof(&r.b, n);
         let h = r.logits(0).iter().fold(0u64, |h, x| (h ^ x.to_bits() as u64).wrapping_mul(0x100000001b3).rotate_left(5));
         println!("  last logits {h:016x}");
+        #[cfg(gpu)]
+        if let Some(c) = &r.card {
+            println!("  {}", c.times());
+        }
         let t = Instant::now();
         let mut out = vec![top(r.logits(0))];
         let mut v = vec![];
@@ -341,10 +391,10 @@ fn kl() {
 /// Jobs of all sizes, close together and after pauses long enough for the threads to park: every item must run once.
 fn pool_test() {
     use std::sync::atomic::{AtomicU64, Ordering::*};
-    let pool = pool::Pool::new(pool::ALL);
+    let pool = pool::Pool::new(pool::all());
     let (t, mut jobs, mut worst) = (Instant::now(), 0u64, 0.0f64);
     while t.elapsed().as_secs() < 60 {
-        let (nt, n) = ([1, 12, pool::ALL, 2, 12, pool::ALL, 7][jobs as usize % 7], jobs as usize % 97);
+        let (nt, n) = ([1, 12, pool::all(), 2, 12, pool::all(), 7][jobs as usize % 7], jobs as usize % 97);
         let c = AtomicU64::new(0);
         let i = Instant::now();
         pool.run(nt, &|th: &pool::Th| {
@@ -367,9 +417,9 @@ fn pool_test() {
 fn kbench() {
     use kern::*;
     use std::sync::atomic::{AtomicU64, Ordering::*};
-    let pool = pool::Pool::new(pool::ALL);
+    let pool = pool::Pool::new(pool::all());
     for (what, bits) in [("int8", 8), ("6 bits", 6), ("5 bits", 5), ("4 bits", 4)] {
-        for (place, e) in [("cache", 1), ("memory", 64 / pool::ALL)] {
+        for (place, e) in [("cache", 1), ("memory", 64 / pool::all())] {
             for nv in [1, 4, 64] {
                 let mut line = format!("{what:7} {place:7} {nv:3} vectors:");
                 for nt in [1, 6, 12] {
@@ -406,7 +456,7 @@ fn kbench() {
 fn kbench() {
     use kern::*;
     use std::sync::atomic::{AtomicU64, Ordering::*};
-    let pool = pool::Pool::new(pool::ALL);
+    let pool = pool::Pool::new(pool::all());
     for nt in [1, 12, 18] {
         for rows in [64, 128] {
             let c = AtomicU64::new(0);

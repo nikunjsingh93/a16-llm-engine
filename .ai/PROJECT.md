@@ -5,7 +5,8 @@ Lasting knowledge. What is going on right now is in [HANDOFF.md](HANDOFF.md).
 ## Overview
 
 An inference engine for Qwen4-35B-A3B (Q4 GGUF) on an ASUS Zenbook A16, written from scratch to be as fast as possible there.
-It has a local server with a chat page and an OpenAI-style API. Since 2026-12-13 it also runs on an x86-64 Linux server (Ryzen 5 6600H, AVX2).
+It has a local server with a chat page and an OpenAI-style API. Since 2026-12-13 it also runs on an x86-64 Linux server (Ryzen 5 6600H, AVX2),
+and since 2026-12-14 on Linux laptops with a 4 GB NVIDIA card (ThinkPad P1, 16 GB).
 
 ## Technology Stack
 
@@ -30,7 +31,9 @@ It has a local server with a chat page and an OpenAI-style API. Since 2026-12-13
 | `src/load.rs`, `gguf.rs` | weights into this engine's layout; the GGUF reader |
 | `src/pool.rs`, `sys.rs`, `linux.rs` | pinned threads and barriers; Windows calls; the same for Linux |
 | `src/arm`, `src/x86` | the kernels of `kern`, `attn`, `delta` and `vision` for each processor, under the same names |
-| `start.sh`, `settings-linux.txt` | starting the server on Linux |
+| `src/gpu`, `src/nogpu.rs`, `build.rs` | the NVIDIA version (below); its stand-in elsewhere; the `gpu` switch, on for x86-64 Linux |
+| `start.sh`, `settings-linux.txt`, `settings-nvidia.txt` | starting the server on Linux, without and with a card |
+| `tools/cardtest` | the test of a card's speed that came before |
 | `tools/exact` | an early copy of the engine that can compute without 8-bit rounding: the reference for accuracy |
 | `tools/probe` | a benchmark of the machine (one file, `rustc -O -Ctarget-cpu=native`) |
 | `tests/tokens`, `tests/text` | token files (int32) and a long text |
@@ -100,8 +103,22 @@ Git), else `Documents\Models\Qwen4-35B-Atomic`.
 - `tools/exact` is ARM only: copy `short.f32` and `long.f32` from the Zenbook's `target/check` before `accuracy.sh`.
 - `src/gate.rs` is the launcher (`a16 gate`, `start.sh`). It is a process of its own because `sys::alloc` never frees: unloading is ending the
   engine. The engine behind it still listens to 127.0.0.1 only, on a port the launcher picks; the launcher checks the key, or without one
-  Host and Origin. It refuses to let other machines in without a key, and to load with less than 26 GB free.
+  Host and Origin. It refuses to let other machines in without a key, and to load with less than 26 GB free (9 with an NVIDIA card).
 - Expected from `accuracy.sh` there: KL 0.089 on both texts, the same bits for 1, 3 and 4 a pass, one hash for all draft settings.
+
+## The NVIDIA version
+
+Part of the x86-64 Linux build; used if the driver is there and the card fits (`a16 card` ends with 0). `card=off` leaves it out.
+
+- `gpu/cuda.rs`: the driver's functions, opened at run time; streams, copies, times a kernel (`A16_LAPS=2`). `kernels.cu` is compiled to `kernels.ptx`
+  by `scripts/ptx.sh` (needs `nvcc`); the PTX is in the repository, so building needs only Rust.
+- `gpu/card.rs`: the forward pass. The card does everything but the routed experts of short passes. Long passes (64 tokens on) do those on the card too.
+- `gpu/cache.rs`: experts in memory. Records lie in `<model>.experts` (22.5 GB, made at the first start); `.hot` beside it notes the most used, to be
+  loaded first. Both can be deleted at any time.
+- `gpu/hot.rs`: experts on the card, in memory that is idle between long passes. Must not change a bit: check with `A16_HOT=0`.
+- `gpu/eye.rs`: the vision tower, in the long passes' memory. `gpu/heat.rs`: rests when the processor nears `heat=`.
+- 4 threads, `block` at most 2048, at least 5 GB free to start. The launcher asks for 9 GB with a card, 26 without. The engine ends with its launcher.
+- Expected from `accuracy.sh`: KL 0.0886 and 0.0822, top-1 519 and 515 of 600, the same bits for 1, 3 and 4 a pass, one hash for all draft settings.
 
 ## Development Commands
 

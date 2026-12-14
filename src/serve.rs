@@ -298,6 +298,16 @@ fn gone(w: &TcpStream) -> bool {
     let _ = w.set_nonblocking(false);
     g
 }
+/// The next event; None after the last, or once the client is gone: the model thread then stops at its next one.
+fn next(rx: &Receiver<Ev>, w: &TcpStream) -> Option<Ev> {
+    use std::sync::mpsc::RecvTimeoutError::Timeout;
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(250)) {
+            Err(Timeout) if !gone(w) => {}
+            e => return e.ok(),
+        }
+    }
+}
 fn conn(mut w: TcpStream, tx: Sender<Req>, ctx: usize, most: usize) -> std::io::Result<()> {
     w.set_nodelay(true)?;
     let mut r = BufReader::new(w.try_clone()?);
@@ -456,7 +466,7 @@ fn stream(mut w: TcpStream, rx: Receiver<Ev>, head: &dyn Fn(&str) -> Vec<(String
     };
     w.write_all(chunk(obj([("role", s("assistant"))]), J::Null, vec![]).as_bytes())?;
     let mut calls = 0;
-    for e in rx {
+    while let Some(e) = next(&rx, &w) {
         let x = match e {
             // (a comment line: fails once the client is gone)
             Ev::Text(x) | Ev::Think(x) if x.is_empty() => ":\n\n".to_string(),
@@ -490,7 +500,7 @@ fn stream(mut w: TcpStream, rx: Receiver<Ev>, head: &dyn Fn(&str) -> Vec<(String
 }
 fn whole(mut w: TcpStream, rx: Receiver<Ev>, head: &dyn Fn(&str) -> Vec<(String, J)>) -> std::io::Result<()> {
     let (mut text, mut think, mut calls) = (String::new(), String::new(), Vec::<(String, String)>::new());
-    for e in rx {
+    while let Some(e) = next(&rx, &w) {
         if gone(&w) {
             return Ok(());
         }

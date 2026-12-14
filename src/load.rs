@@ -58,9 +58,23 @@ pub struct Att {
     pub iqn: Vec<f32>,
     pub ikn: Vec<f32>,
 }
+#[cfg_attr(not(gpu), allow(dead_code))]
 pub enum Ex {
     K { gu: Kq, down: Kq },
     W { gu: Vec<W8>, down: Vec<W8> },
+    /// int8 ones, as the records of gpu/cache.rs
+    R(&'static Tab),
+}
+impl Ex {
+    /// Gives their memory back.
+    #[cfg_attr(not(gpu), allow(dead_code))]
+    pub fn free(self) {
+        match self {
+            Ex::K { gu, down } => [gu, down].iter().for_each(|w| sys::free(w.p, w.stride * NE)),
+            Ex::W { gu, down } => gu.iter().chain(&down).for_each(|w| sys::free(w.p, w.padded() * w.cols)),
+            Ex::R(_) => {}
+        }
+    }
 }
 pub struct Moe {
     pub router: Vec<f32>,
@@ -112,10 +126,17 @@ pub struct Model {
     pub mtp: Mtp,
 }
 
-fn each_par(n: usize, f: impl Fn(usize) + Sync) {
+pub fn each_par(n: usize, f: impl Fn(usize) + Sync) {
+    #[allow(unused_mut)]
+    let mut most = crate::pool::all();
+    // (a laptop with a graphics card gets too hot with all)
+    #[cfg(gpu)]
+    if crate::gpu::cuda::cu().is_some() {
+        most = most.min(3);
+    }
     let i = AtomicUsize::new(0);
     std::thread::scope(|s| {
-        for _ in 0..crate::pool::ALL.min(n) {
+        for _ in 0..most.min(n) {
             s.spawn(|| {
                 loop {
                     let k = i.fetch_add(1, Relaxed);
@@ -132,7 +153,7 @@ fn each_par(n: usize, f: impl Fn(usize) + Sync) {
 fn dense(g: &Gguf, names: &[String]) -> W8 {
     let ts: Vec<_> = names.iter().map(|n| g.tensor(n)).collect();
     let cols = ts[0].cols;
-    let w = W8::new(ts.iter().map(|t| t.rows).sum(), cols);
+    let mut w = W8::new(ts.iter().map(|t| t.rows).sum(), cols);
     let mut r0 = 0;
     for t in ts {
         assert_eq!(t.cols, cols);
@@ -156,6 +177,7 @@ fn dense(g: &Gguf, names: &[String]) -> W8 {
         g.done(t);
         r0 += t.rows;
     }
+    crate::model::card::lift(&mut w);
     w
 }
 fn experts(g: &Gguf, l: usize) -> Ex {
@@ -211,6 +233,15 @@ fn experts(g: &Gguf, l: usize) -> Ex {
     };
     Ex::K { gu: mk(&[ga, up]), down: mk(&[dn]) }
 }
+/// With a graphics card, the experts come from their own file.
+#[cfg(gpu)]
+fn far_or(l: usize, ex: impl Fn() -> Ex) -> Ex {
+    if crate::gpu::cuda::cu().is_some() { crate::model::card::far_experts(l) } else { ex() }
+}
+#[cfg(not(gpu))]
+fn far_or(_: usize, ex: impl Fn() -> Ex) -> Ex {
+    ex()
+}
 fn mixer(g: &Gguf, n: &str, d: &str, u: &str) -> Mixer {
     Mixer { norm: g.f32s(n), down: dense(g, &[d.into()]), up: dense(g, &[u.into()]) }
 }
@@ -260,7 +291,7 @@ fn layer(g: &Gguf, l: usize) -> Layer {
         sgate: g.f32s(&n("ffn_gate_inp_shexp.weight")),
         sgu: dense(g, &[n("ffn_gate_shexp.weight"), n("ffn_up_shexp.weight")]),
         sdown: dense(g, &[n("ffn_down_shexp.weight")]),
-        ex: experts(g, l),
+        ex: far_or(l, || experts(g, l)),
     };
     Layer { m1: m("attn"), m2: m("ffn"), tok, moe }
 }
@@ -272,6 +303,10 @@ impl Model {
             is("block_count", 41) && is("embedding_length", D) && is("expert_count", NE),
             "this engine runs Qwen4-35B-A3B only"
         );
+        #[cfg(gpu)]
+        if crate::gpu::cuda::cu().is_some() {
+            crate::gpu::cache::make(path, |l| experts(&g, l));
+        }
         let layers = (0..L).map(|l| layer(&g, l)).collect();
         let nx = |s: &str| format!("blk.40.nextn.{s}.weight");
         let mtp = Mtp {

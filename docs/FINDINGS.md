@@ -206,7 +206,54 @@ released once it is copied (`Gguf::done`). Two wrong guesses came first (helper 
 
 Also: a Linux thread inherits its parent's core pinning, so helper threads have to be moved off the engine's cores (`sys::aside`).
 
+## Would a 4 GB graphics card help? (a test, no engine, 2026-12-14)
+
+`tools/cardtest/split.c` (`gcc -O3 -march=native split.c -lcuda -lnvrtc -lpthread`) times the split that fits a laptop with 32 GB and a 4 GB
+card: the dense int8 matrices on the card, the routed experts on the processor. ThinkPad P1 Gen 3 (i7-10750H, Quadro T2000 Max-Q), made-up
+weights of the model's sizes:
+
+- The dense part is 2.33 GB; 1.4 GB of the card stay free. A handover there and back takes 14 us, 40 of them a pass: no obstacle.
+- Writing, one token a pass: card 17 ms (136 GB/s), processor 20 to 22 ms with 4 threads. Together 37 ms cold, 40 ms warm, against 71 ms for a
+  whole pass on the Ryzen server.
+- Reading, 512 at a time: card 1.46 ms a token, processor 1.8 (cold) to about 2.4 (mean of two minutes).
+- Heat: after about 35 s the laptop lowers its own power and stays at 73 to 79 C; writing loses 6%. With 6 threads it reaches 97 to 98 C
+  at once, for little gain: use 4.
+- For comparison, llama.cpp b12973 on that laptop as it is used (16 GB, Unsloth's Q4_K_M, dense part on the card, experts mapped from the SSD):
+  reading 48 to 53 tokens a second, writing 7 to 14 (mostly 11 to 12). Within a chat it fetches only 10 to 35 MB a token from the SSD: the
+  experts in use mostly stay cached. A prompt of 3,000 to 6,000 tokens fetches 13 to 15 GB. It peaks at 99 C.
+- Not in these times: attention, DeltaNet's other steps, choosing experts, drafts. The experts took 5 GB here, not their 20.5.
+
+## The NVIDIA version (ThinkPad P1, 16 GB, 4 GB card, 2026-12-14)
+
+The test above was right about the split, and wrong that 16 GB are too few. The experts' 22.5 GB lie in a file of their own, one record an expert, and
+memory holds as many as fit (11.6 GB, about half). Everything below was measured with the processor held to 60% of its top clock (about 3 GHz).
+
+| | first version | now | by |
+|---|---|---|---|
+| Reading 4k tokens | 126–146 | 340–348 | the card does the routed experts too, copied there in groups while it works on others |
+| Writing, benchmark text | 23.6 | 30.3 | the card keeps the most used experts in whatever memory is idle between long passes |
+| Writing, through the server | 15–16 | 24–26 | dropping experts by recent use as well as by use over time |
+| A picture of 960 tokens | 24.5 s | 4.7 s | the vision tower on the card |
+| A free engine after a client left | 17.5 s | 4.9 s | looking at the connection while waiting (all machines) |
+
+- **Long passes** (64 tokens and more): each expert's tokens are sorted on the processor, groups of experts go to 2 x 24 places on the card by a second stream.
+  Reading from the SSD runs at the disk's 3.6 GB/s already.
+- **Short passes** (writing): the processor does the experts, the card those it has. Its kernels form the same integer sums and round the same way as
+  `x86/kern.rs`, so what happens to be on the card changes no bit. `A16_HOT=0` turns this off to check it.
+- **Keys and values** lie by position. Those that find no room on the card stay in the computer's memory, and unused ones lend their place to experts. So a
+  64k or 128k context costs an ordinary chat next to nothing (28.8 against 30.3); a full one writes at 15.
+- **The experts to drop**: counting use with a long memory alone kept old favourites and fetched 118 MB a pass. Two scores, one that halves every
+  10 passes, brought it to about 42 (by a simulation on recorded traces). An expert on the card is the first to leave the computer's memory.
+- **Memory is the limit** for writing: 36 GB/s with 4 threads, 37 with 6. More threads only heat.
+- **Heat**: at full clock the processor jumps past 95 C within a fraction of a second, too fast for a program that looks and rests. With the lower clock the
+  hottest was 83 C in all the server's tests. Without it, `heat=` is all there is, and that has not been tested at length.
+- **The tower on the card** differs from the processor's by 0.25% (f32 against f16 in places). The weights are read two blocks ahead.
+- **A trap**: the engine is a process of the launcher's, and once outlived it. Two models then filled the memory, and Linux ended one. Now the engine
+  follows its launcher (`launcher=`), and refuses to start with less than 5 GB free.
+
 ## Ideas not tried
+
+- The NVIDIA version: a long reply in a nearly full context (15 tokens a second), where the older keys and values are reached through the bus.
 
 - The x86 version: experts in the order they lie in memory, to come closer to the memory's speed when writing.
 

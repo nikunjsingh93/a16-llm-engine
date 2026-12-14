@@ -14,6 +14,8 @@ pub struct Conf {
     pub block: usize,
     /// the most drafts a pass (0 to 3)
     pub drafts: usize,
+    /// with a graphics card: the most bytes of experts in memory (0: what is free)
+    pub room: usize,
 }
 #[derive(Default, Clone, Copy)]
 pub struct Stats {
@@ -36,6 +38,8 @@ pub struct Runner {
     pub pool: Pool,
     pub b: Buf,
     pub st: State,
+    /// with an NVIDIA card: it does most of the work, and keeps the state
+    pub card: Option<card::Card>,
     pub c: Conf,
     pub seen: Seen,
     /// the streams of the last token read, for the draft block
@@ -63,16 +67,20 @@ impl Runner {
                 prefetch(md, &t[..n], n - 1, n);
             }
         });
+        let mut b = Buf::new(c.block.max(32));
+        let card = card::Card::new(md, cap, &mut b, c.room);
+        let tv = if card.is_some() { [0.040, 0.053, 0.066, 0.077] } else { TV };
         Runner {
             md,
-            pool: Pool::new(crate::pool::ALL),
-            b: Buf::new(c.block.max(32)),
+            pool: Pool::new(crate::pool::all()),
+            card,
+            b,
             st: State::new(cap),
             c,
             seen: Seen::new(),
             tail: vec![0.0; 4 * D],
             next: None,
-            tv: TV,
+            tv,
             td: TD,
             stats: Stats::default(),
             kept: vec![],
@@ -90,7 +98,8 @@ impl Runner {
                 Some(i) => self.st.pics.remove(i),
                 None => {
                     self.seen_pics += 1;
-                    let rows = self.tower.as_ref().unwrap().see(&self.pool, self.c.pt, &p);
+                    let card = &mut self.card;
+                    let rows = self.tower.as_ref().unwrap().see(&self.pool, self.c.pt, &p, |t, x, n, cs| card.as_mut()?.see(t, x, n, cs));
                     Pic { id: self.seen_pics % ((u32::MAX - PIC) / CELLS), nx: p.w / CELL, ny: p.h / CELL, rows, of: p }
                 }
             };
@@ -112,6 +121,46 @@ impl Runner {
     pub fn logits(&self, row: usize) -> &[f32] {
         unsafe { self.b.logits.sl(row * VOCAB, VOCAB) }
     }
+    /// Runs the next n tokens of st.toks, with nt threads.
+    pub fn forward(&mut self, nt: usize, n: usize, want: Want) {
+        match &mut self.card {
+            Some(c) => c.forward(&self.pool, nt, self.md, &mut self.st, &self.b, n, want),
+            None => forward(&self.pool, nt, self.md, &mut self.st, &self.b, n, want),
+        }
+    }
+    fn draft(&mut self, nt: usize, pos0: usize, toks: &[u32], look: bool) -> (u32, f32) {
+        let s = look.then_some(&self.seen);
+        match &mut self.card {
+            Some(c) => c.draft(&self.pool, nt, self.md, &self.st, &self.b, pos0, toks, s),
+            None => draft(&self.pool, nt, self.md, &self.st, &self.b, pos0, toks, s),
+        }
+    }
+    pub fn commit(&mut self, n: usize, kept: usize) {
+        match &mut self.card {
+            Some(c) => c.commit(self.md, &mut self.st, n, kept),
+            None => commit(&self.pool, self.c.dt, self.md, &mut self.st, n, kept),
+        }
+    }
+    /// Keeps the streams of row t of the last pass, for the draft block.
+    fn keep(&mut self, t: usize) {
+        match &self.card {
+            Some(c) => c.row(t, &mut self.tail),
+            None => self.tail.copy_from_slice(unsafe { self.b.res.sl(t * 4 * D, 4 * D) }),
+        }
+    }
+    /// Puts the kept streams into row 0.
+    fn tail(&self) {
+        match &self.card {
+            Some(c) => c.set_row(&self.tail),
+            None => unsafe { self.b.res.sl(0, 4 * D) }.copy_from_slice(&self.tail),
+        }
+    }
+    pub fn clear(&mut self) {
+        match &mut self.card {
+            Some(c) => c.clear(&mut self.st),
+            None => self.st.clear(),
+        }
+    }
     /// Reads a prompt, going on from the longest kept state it starts with, and keeps the state at the places asked
     /// for. Returns how many tokens were not read again, or None if it was stopped.
     pub fn prompt(&mut self, toks: &[u32], keep: &[usize], mut go: impl FnMut(usize) -> bool) -> Option<usize> {
@@ -124,11 +173,14 @@ impl Runner {
         let best = self.kept.iter().enumerate().filter(|(_, k)| k.0 <= most).max_by_key(|(_, k)| k.0).map(|x| x.0);
         match best {
             Some(i) if !live || self.kept[i].0 > self.st.pos => {
-                self.st.load(&self.kept[i].1, self.kept[i].0);
+                match &mut self.card {
+                    Some(c) => c.load(&mut self.st, &self.kept[i].1, self.kept[i].0),
+                    None => self.st.load(&self.kept[i].1, self.kept[i].0),
+                }
                 self.tail.copy_from_slice(&self.kept[i].2);
             }
             _ if live => {}
-            _ => self.st.clear(),
+            _ => self.clear(),
         }
         let had = self.st.pos;
         for &p in keep.iter().filter(|&&p| p > had && p < toks.len()).chain([&toks.len()]) {
@@ -140,7 +192,8 @@ impl Runner {
                     // the first is the system prompt's; after it, the oldest goes
                     self.kept.remove(1);
                 }
-                self.kept.push((p, self.st.save(), self.tail.clone()));
+                let s = self.card.as_ref().map_or_else(|| self.st.save(), |c| c.save(&self.st));
+                self.kept.push((p, s, self.tail.clone()));
             }
         }
         Some(had)
@@ -157,8 +210,8 @@ impl Runner {
         self.next = None;
         // the row before this read has its next token now
         if from > 0 && self.c.drafts > 0 {
-            unsafe { self.b.res.sl(0, 4 * D) }.copy_from_slice(&self.tail);
-            draft(&self.pool, self.c.dt, self.md, &self.st, &self.b, from - 1, &toks[from..from + 1], None);
+            self.tail();
+            self.draft(self.c.dt, from - 1, &toks[from..from + 1], false);
         }
         let (md, ids) = (self.md, &toks[..n]);
         std::thread::scope(|s| {
@@ -173,7 +226,10 @@ impl Runner {
                     prefetch(md, ids, a, a + 32);
                 } });
             }
-            self.blocks(toks, go)
+            let all = self.blocks(toks, go);
+            // (if it was stopped, the rest's rows are not needed)
+            next.store(n, std::sync::atomic::Ordering::Relaxed);
+            all
         })
     }
     fn blocks(&mut self, toks: &[u32], mut go: impl FnMut(usize) -> bool) -> bool {
@@ -186,11 +242,11 @@ impl Runner {
             let k = self.c.block.min(n - p);
             let want = if p + k == n { Want::Last } else { Want::None };
             let nt = if k <= SMALL { self.c.dt } else { self.c.pt };
-            forward(&self.pool, nt, self.md, &mut self.st, &self.b, k, want);
-            self.tail.copy_from_slice(unsafe { self.b.res.sl((k - 1) * 4 * D, 4 * D) });
+            self.forward(nt, k, want);
+            self.keep(k - 1);
             let m = if p + k == n { k - 1 } else { k };
             if self.c.drafts > 0 && m > 0 {
-                draft(&self.pool, self.c.pt, self.md, &self.st, &self.b, p, &toks[p + 1..p + 1 + m], None);
+                self.draft(self.c.pt, p, &toks[p + 1..p + 1 + m], false);
             }
         }
         true
@@ -210,15 +266,14 @@ impl Runner {
         }
         if self.c.drafts == 0 {
             self.st.spec = false;
-            forward(&self.pool, self.c.dt, self.md, &mut self.st, &self.b, 1, Want::Last);
+            self.forward(self.c.dt, 1, Want::Last);
             out.push(pick(self.logits(0)));
             self.stats.passes += 1;
             return;
         }
         if self.next.is_none() {
-            unsafe { self.b.res.sl(0, 4 * D) }.copy_from_slice(&self.tail);
-            let s = Some(&self.seen);
-            self.next = Some(draft(&self.pool, self.c.dt, self.md, &self.st, &self.b, p - 1, &[t], s));
+            self.tail();
+            self.next = Some(self.draft(self.c.dt, p - 1, &[t], true));
         }
         let lap = Instant::now();
         // a chain of drafts, as long as one more is expected to pay
@@ -240,16 +295,15 @@ impl Runner {
             if ds.len() == dmax || surv * 0.9 * t1 < (1.0 + sum) * (self.tv[(g + 2).min(3)] - self.tv[g + 1] + self.td) {
                 break;
             }
-            let s = Some(&self.seen);
             let i = Instant::now();
-            (d, c) = draft(&self.pool, self.c.dt, self.md, &self.st, &self.b, p + g, &[d], s);
+            (d, c) = self.draft(self.c.dt, p + g, &[d], true);
             self.td += 0.1 * (i.elapsed().as_secs_f64() - self.td);
         }
         self.stats.t[0] += lap.elapsed().as_secs_f64();
         self.st.spec = true;
         let n = 1 + ds.len();
         let i = Instant::now();
-        forward(&self.pool, self.c.dt, self.md, &mut self.st, &self.b, n, Want::All);
+        self.forward(self.c.dt, n, Want::All);
         let e = i.elapsed().as_secs_f64();
         let v = &mut self.tv[n - 1];
         *v += 0.1 * (e.min(2.0 * *v) - *v);
@@ -266,8 +320,8 @@ impl Runner {
         }
         self.stats.t[2] += lap.elapsed().as_secs_f64();
         let lap = Instant::now();
-        commit(&self.pool, self.c.dt, self.md, &mut self.st, n, acc + 1);
-        self.tail.copy_from_slice(unsafe { self.b.res.sl(acc * 4 * D, 4 * D) });
+        self.commit(n, acc + 1);
+        self.keep(acc);
         self.st.toks.truncate(p + acc + 1);
         self.stats.t[3] += lap.elapsed().as_secs_f64();
         let lap = Instant::now();
@@ -275,7 +329,7 @@ impl Runner {
         self.st.toks.push(*out.last().unwrap());
         self.ahead();
         self.st.toks.pop();
-        self.next = Some(draft(&self.pool, self.c.dt, self.md, &self.st, &self.b, p, out, Some(&self.seen)));
+        self.next = Some(self.draft(self.c.dt, p, out, true));
         self.stats.t[4] += lap.elapsed().as_secs_f64();
         self.stats.passes += 1;
         self.stats.drafted += ds.len();
@@ -283,6 +337,7 @@ impl Runner {
     }
     pub fn times(&self) -> String {
         let t: Vec<_> = self.tv.iter().map(|t| format!("{:.1}", t * 1e3)).collect();
-        format!("ms a pass of 1-4 tokens: {}; a draft {:.1}", t.join(" "), self.td * 1e3)
+        let t = format!("ms a pass of 1-4 tokens: {}; a draft {:.1}", t.join(" "), self.td * 1e3);
+        self.card.as_ref().map_or(t.clone(), |c| format!("{t}; {}", c.times()))
     }
 }

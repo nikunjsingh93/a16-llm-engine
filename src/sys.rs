@@ -6,6 +6,8 @@ struct Range { p: *const c_void, n: usize }
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn VirtualAlloc(a: *mut c_void, n: usize, t: u32, p: u32) -> *mut c_void;
+    #[allow(dead_code)]
+    fn VirtualFree(a: *mut c_void, n: usize, t: u32) -> i32;
     fn SetThreadAffinityMask(h: H, m: usize) -> usize;
     fn SetThreadPriority(h: H, p: i32) -> i32;
     fn GetCurrentThread() -> H;
@@ -47,6 +49,11 @@ pub fn alloc<T>(n: usize) -> *mut T {
     let p = unsafe { VirtualAlloc(std::ptr::null_mut(), (n * size_of::<T>()).max(1), 0x3000, 4) };
     assert!(!p.is_null(), "out of memory: {} MB", (n * size_of::<T>()) >> 20);
     p as *mut T
+}
+/// Gives back n numbers of `alloc`'s.
+#[allow(dead_code)]
+pub fn free<T>(p: *mut T, _: usize) {
+    unsafe { VirtualFree(p as *mut c_void, 0, 0x8000) };
 }
 pub fn pin(core: usize) {
     unsafe {

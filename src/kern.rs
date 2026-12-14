@@ -8,13 +8,16 @@ pub const fn seg(cols: usize) -> usize { if cols < SEG { cols } else { SEG } }
 pub const fn segs(cols: usize) -> usize { cols / seg(cols) }
 
 /// A dense matrix as int8.
-pub struct W8 { pub rows: usize, pub cols: usize, pub p: *mut i8, pub rs: Vec<f32> }
+#[cfg_attr(not(gpu), allow(dead_code))]
+pub struct W8 { pub rows: usize, pub cols: usize, pub p: *mut i8, pub rs: Vec<f32>,
+    /// where it lies on a graphics card, if there is one; then p and rs are empty
+    pub dev: crate::model::card::Dev }
 unsafe impl Sync for W8 {}
 unsafe impl Send for W8 {}
 impl W8 {
     pub fn new(rows: usize, cols: usize) -> W8 {
         let r = rows.div_ceil(32) * 32;
-        W8 { rows, cols, p: crate::sys::alloc(r * cols), rs: vec![0.0; r * segs(cols)] }
+        W8 { rows, cols, p: crate::sys::alloc(r * cols), rs: vec![0.0; r * segs(cols)], dev: Default::default() }
     }
     pub fn padded(&self) -> usize { self.rows.div_ceil(32) * 32 }
     /// Writes row r from f32.
@@ -32,7 +35,22 @@ impl W8 {
     } }
 }
 /// K-quant experts (4, 5 or 6 bits): w = rs (m q - o), with m and o small integers for every 32 (6 bits: 16) columns.
-pub struct Kq { pub bits: usize, pub rows: usize, pub cols: usize, pub stride: usize, pub p: *mut u8, pub rs: Vec<f32> }
+#[cfg_attr(not(gpu), allow(dead_code))]
+pub struct Kq { pub bits: usize, pub rows: usize, pub cols: usize, pub stride: usize, pub p: *mut u8, pub rs: Vec<f32>,
+    /// where not all experts are in memory: their records, and where in one this matrix begins (its scales follow it)
+    pub tab: Option<&'static Tab>, pub off: usize }
+/// A layer's experts' records (gpu/cache.rs); null while one is not in memory.
+pub type Tab = [std::sync::atomic::AtomicPtr<u8>; 256];
+/// An expert's record. Waits for it if it is still on its way.
+#[inline]
+#[cfg_attr(not(gpu), allow(dead_code))]
+pub fn record(t: &Tab, e: usize) -> *const u8 {
+    loop {
+        let p = t[e].load(std::sync::atomic::Ordering::Acquire);
+        if !p.is_null() { return p; }
+        std::hint::spin_loop();
+    }
+}
 unsafe impl Sync for Kq {}
 unsafe impl Send for Kq {}
 pub const fn sub_bytes(bits: usize) -> usize { match bits { 4 => 48 + 256, 5 => 48 + 256 + 64, _ => 32 + 256 + 128 } }
@@ -40,8 +58,20 @@ pub const fn shift(bits: usize) -> i32 { if bits == 5 { 6 } else { 5 } }
 impl Kq {
     pub fn new(bits: usize, rows: usize, cols: usize, n: usize) -> Kq {
         let stride = rows / 16 * (cols / 32) * sub_bytes(bits);
-        Kq { bits, rows, cols, stride, p: crate::sys::alloc(stride * n), rs: vec![0.0; rows * n * segs(cols)] }
+        Kq { bits, rows, cols, stride, p: crate::sys::alloc(stride * n), rs: vec![0.0; rows * n * segs(cols)], tab: None, off: 0 }
     }
+    /// Expert e's data and scales.
+    ///
+    /// # Safety
+    /// e is one of them.
+    #[inline(always)]
+    #[cfg_attr(not(gpu), allow(dead_code))]
+    pub unsafe fn ex(&self, e: usize) -> (*const u8, *const f32) { unsafe {
+        match self.tab {
+            None => (self.p.add(e * self.stride), self.rs.as_ptr().add(e * self.rows * segs(self.cols))),
+            Some(t) => { let p = record(t, e).add(self.off); (p, p.add(self.stride) as *const f32) }
+        }
+    } }
     /// Writes 16 rows of expert e: their integers, and their steps and offsets per 16 columns.
     ///
     /// # Safety

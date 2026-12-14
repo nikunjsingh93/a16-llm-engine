@@ -24,6 +24,14 @@ pub fn follow_parent() {
     }
 }
 
+/// The same for the engine that the launcher `pid` started. (The call above would end it with the thread that started it.)
+pub fn follow(pid: i32) {
+    std::thread::spawn(move || loop {
+        if unsafe { getppid() } != pid { std::process::exit(0); }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    });
+}
+
 /// Zeroed, 64 KiB aligned memory that lives as long as the process (in large pages where it is large).
 pub fn alloc<T>(n: usize) -> *mut T {
     let n = (n * size_of::<T>()).max(1);
@@ -38,6 +46,26 @@ pub fn alloc<T>(n: usize) -> *mut T {
         p as *mut T
     }
 }
+/// Gives back n bytes of `alloc`'s.
+pub fn free<T>(p: *mut T, n: usize) {
+    if !p.is_null() { unsafe { munmap(p as *mut c_void, (n * size_of::<T>()).next_multiple_of(4096)); } }
+}
+/// Has mapped memory read from its file soon.
+#[cfg(gpu)]
+pub fn ahead<T>(v: &[T]) {
+    let a = v.as_ptr() as usize / 4096 * 4096;
+    unsafe { madvise(a as *mut c_void, v.as_ptr() as usize + size_of_val(v) - a, 3); }
+}
+/// Has the pages of a file leave the cache.
+#[cfg(gpu)]
+pub fn forget(fd: c_int) { unsafe { posix_fadvise(fd, 0, 0, 4); } }
+/// The memory other programs leave free, in bytes.
+#[cfg(gpu)]
+pub fn spare() -> usize {
+    let s = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let l = s.lines().find(|l| l.starts_with("MemAvailable:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<usize>().ok());
+    l.unwrap_or(0) * 1024
+}
 /// (a higher priority would need the administrator)
 pub fn pin(core: usize) {
     let mask = [1u64 << core];
@@ -46,7 +74,7 @@ pub fn pin(core: usize) {
 /// For the threads that only help: the cores' second hardware threads, after everything else. (A thread starts with its
 /// parent's affinity here, so those begun by a pinned one would all share its core.)
 pub fn aside() {
-    let mask = [0xaaau64];
+    let mask = [crate::pool::second()];
     unsafe {
         sched_setaffinity(0, 8, mask.as_ptr());
         setpriority(0, 0, 10);

@@ -174,7 +174,7 @@ unsafe fn fours(x: &[Vx], g: usize, c0: usize, mut f: impl FnMut(usize, usize, &
 } }
 /// Panels a..b of a dense matrix times the vectors; y[v] is vector v's whole output.
 pub unsafe fn w8_vec(w: &W8, a: usize, b: usize, x: &[Vx], y: &[*mut f32]) { unsafe { w8_rows(Pan { p: w.p, cols: w.cols, rs: w.rs.as_ptr() }, a, b, x, y) } }
-unsafe fn w8_rows(w: Pan, a: usize, b: usize, x: &[Vx], y: &[*mut f32]) { unsafe {
+pub unsafe fn w8_rows(w: Pan, a: usize, b: usize, x: &[Vx], y: &[*mut f32]) { unsafe {
     let (c, ns) = (seg(w.cols), segs(w.cols));
     for p in a..b { for g in 0..ns {
         let (wp, rs) = (w.p.add(p * 16 * w.cols + g * c * 16), w.rs.add((p * ns + g) * 16));
@@ -197,9 +197,10 @@ unsafe fn kq_rows<const B: usize>(w: &Kq, e: usize, a: usize, b: usize, x: &[Vx]
     let (c, ns) = (seg(w.cols), segs(w.cols));
     let k = c / 32;
     let mut un = std::mem::MaybeUninit::<Un>::uninit();
+    let (w, rs) = w.ex(e);
     for p in a..b { for g in 0..ns {
-        let wp = w.p.add(e * w.stride + (p * ns + g) * k * sub_bytes(B)) as *const u8;
-        let rs = w.rs.as_ptr().add((e * w.rows + p * 16) * ns + g * 16);
+        let wp = w.add((p * ns + g) * k * sub_bytes(B));
+        let rs = rs.add((p * ns + g) * 16);
         unpack::<B>(wp, k, un.as_mut_ptr());
         let un = &*un.as_ptr();
         fours(x, g, g * c, |v0, n, q, bs, s, second| {

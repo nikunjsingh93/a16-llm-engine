@@ -1,7 +1,8 @@
 # a16-llm-engine
 
 An LLM inference engine written from scratch in Rust for exactly **one model**: Qwen4-35B-A3B at Q4, on
-an ASUS Zenbook A16 (Snapdragon X2 Elite Extreme, 48 GB), and since on [a Linux server](#on-a-linux-server-x86-64-with-avx2) too. It runs on the CPU only and has no dependencies. A chat page and
+an ASUS Zenbook A16 (Snapdragon X2 Elite Extreme, 48 GB), and since on [a Linux server](#on-a-linux-server-x86-64-with-avx2) and on [Linux laptops with a 4 GB NVIDIA card](#on-a-linux-laptop-with-a-4-gb-nvidia-card) too.
+It has no dependencies, and uses the CPU only, except on those laptops. A chat page and
 an OpenAI-style API are built in, and both take pictures.
 
 ## Speed
@@ -95,10 +96,36 @@ WantedBy=default.target
 
 then `systemctl --user enable --now a16`.
 
+## On a Linux laptop with a 4 GB NVIDIA card
+
+The card holds the dense part of the model and the chat, and the processor and the card share the experts. Those that find no room in memory are
+fetched from the SSD, so 16 GB are enough. Measured on a ThinkPad P1 Gen 3 (i7-10750H, Quadro T2000 Max-Q with 4 GB, 16 GB of memory), its
+processor held to about 3 GHz against heat:
+
+| | llama.cpp b12973, as it was set up there | this engine |
+|---|---|---|
+| Reading, prompts of 4,000 to 16,000 tokens | 48–53 | **320–355** |
+| Writing, through the server | 7–14 | **20–26** |
+| A 1024 x 960 picture | not measured | 4.7 s |
+
+(llama.cpp ran another Q4 file of the same model, and not the same prompts.) A 58,661-token chat was read at 285 and answered at 15, and all five notes hidden in it were found.
+Accuracy: KL 0.089 and 0.082, as on the other machines.
+
+It is built and started as on the server; `start.sh` sees the card and uses [settings-nvidia.txt](settings-nvidia.txt) (64k context). Needed: NVIDIA's
+driver (no CUDA toolkit), 5 GB of free memory at the least, and a fast SSD with **62 GB**: the first start writes the experts to a file of 22.5 GB
+beside the model. It takes all the memory that is free but about 1.5 GB, and gives it back after `idle` seconds. More memory means fewer waits for the SSD.
+
+`heat = 94` in the settings slows the engine down before the processor gets hotter than that. At its full clock this laptop heats up faster than a program
+can react, so a lower clock is the better cure, and costs little speed because the memory is the limit:
+
+```bash
+echo 60 | sudo tee /sys/devices/system/cpu/intel_pstate/max_perf_pct     # until the next restart
+```
+
 ## What you need
 
 - A Snapdragon X2 Elite Extreme laptop (18 cores, SME, i8mm) with 48 GB, running Windows 11. The thread layout is fixed to
-  this chip; other ARM chips are untested. (Or the Linux server above.)
+  this chip; other ARM chips are untested. (Or one of the Linux machines above.)
 - About 24 GB of free memory (30 GB for a full 128k context) and 39 GB of disk, on an SSD.
 - The model as GGUF in two parts. It was made and tested with
   `Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf` and its second part (the "Atomic" Q4_K_M). The model is not
@@ -138,6 +165,7 @@ may be written as `128k`; a wrong line is named and nothing starts. Options can 
 | `follow=` | 1 in start.cmd, else 0 | 1: the server ends when the program that started it ends |
 | `block=` | 2048 | tokens read at a time |
 | `pt=`, `dt=` | 18, 12 | threads for reading and for writing |
+| `card=`, `ram=`, `heat=` | on, 0, 94 | with an NVIDIA card only: `off` leaves it out; GB of memory for experts (0: what is free); the hottest the processor may get, in °C (0: no limit) |
 
 If the linker fails with error 1104, the folder's path is too long: clone to a shorter one.
 
@@ -179,7 +207,7 @@ In Git Bash. The scripts find the model as `start.cmd` does.
 
 ## Limits
 
-- One model, two machines. No video or sound, no batching of several users.
+- One model, three kinds of machine. No video or sound, no batching of several users.
 - It is new: one serious bug was found and fixed on its first day (see the findings), and there may be more.
 - Not tested: battery power. Interlaced PNGs and CMYK JPEGs are refused by the API, and a photo's rotation mark is ignored there
   (the chat page handles both).

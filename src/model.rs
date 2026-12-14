@@ -9,6 +9,10 @@ use crate::load::*;
 use crate::pool::{Pool, Th};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
 
+#[cfg_attr(gpu, path = "gpu/card.rs")]
+#[cfg_attr(not(gpu), path = "nogpu.rs")]
+pub mod card;
+
 const NU: usize = 8;
 /// the mixers' low rank (256), the 4 scatter weights, padding
 const LO: usize = 288;
@@ -80,6 +84,9 @@ pub struct Saved {
     ssm: Vec<f32>,
     hist: Vec<f32>,
     ng: Vec<f32>,
+    /// (only with a graphics card)
+    #[cfg_attr(not(gpu), allow(dead_code))]
+    ir: Vec<f32>,
 }
 impl State {
     pub fn new(cap: usize) -> State {
@@ -135,7 +142,7 @@ impl State {
     pub fn save(&self) -> Saved {
         let c = self.cur;
         let ng = (1..=self.pos.min(9)).flat_map(|i| unsafe { self.ng.sl((self.pos - i) % RING * D4, D4).to_vec() });
-        unsafe { Saved { ssm: self.ssm[c].sl(0, 30 * SSM).to_vec(), hist: self.hist[c].sl(0, 90 * D4).to_vec(), ng: ng.collect() } }
+        unsafe { Saved { ssm: self.ssm[c].sl(0, 30 * SSM).to_vec(), hist: self.hist[c].sl(0, 90 * D4).to_vec(), ng: ng.collect(), ir: vec![] } }
     }
     pub fn load(&mut self, s: &Saved, pos: usize) {
         (self.pos, self.cur) = (pos, 0);
@@ -305,7 +312,7 @@ pub struct Buf {
     /// DeltaNet's prepared keys and queries, a chunk's
     kb: P<f32>,
     val: P<f32>,
-    pub prof: &'static [AtomicU64; 16],
+    pub prof: &'static [AtomicU64; 17],
 }
 impl Buf {
     pub fn new(nmax: usize) -> Buf {
@@ -363,9 +370,9 @@ impl Buf {
         b
     }
 }
-pub const PROF: [&str; 16] = [
+pub const PROF: [&str; 17] = [
     "mix:norm", "mix:down", "mix:up", "rec:in", "rec:state", "rec:out", "attn", "router", "experts", "combine", "ngram",
-    "head", "att:in", "att:keys", "att:pools", "att:core",
+    "head", "att:in", "att:keys", "att:pools", "att:core", "card",
 ];
 struct Lap<'a> {
     t: std::time::Instant,
@@ -925,25 +932,31 @@ fn attn(
     lp.lap(6);
 }
 
-/// Picks each token's experts and groups the work by expert.
+/// The router's products for each token and expert.
 fn route(th: &Th, m: &Moe, b: &Buf, n: usize) {
     let gs = if n > SMALL { 8 } else { SMALL };
     th.each(n.div_ceil(gs) * 16, |i| unsafe {
         let (t, e) = (i / 16 * gs, i % 16 * 16);
         gemm(m.router.as_ptr(), D, e, e + 16, b.mix.at(t * D), (n - t).min(gs), b.lg.at(t * NE), NE);
     });
+}
+/// The experts with the largest products, in their order, and their weights.
+fn eight(l: &[f32]) -> [(u32, f32); NU] {
+    let mut id: [u32; NE] = std::array::from_fn(|i| i as u32);
+    id.select_nth_unstable_by(NU - 1, |a, b| l[*b as usize].total_cmp(&l[*a as usize]).then(a.cmp(b)));
+    id[..NU].sort_unstable();
+    let mx = id[..NU].iter().fold(f32::MIN, |m, &e| m.max(l[e as usize]));
+    let ex: [f32; NU] = std::array::from_fn(|i| (l[id[i] as usize] - mx).exp());
+    let s: f32 = ex.iter().sum();
+    std::array::from_fn(|i| (id[i], ex[i] / s))
+}
+/// Picks each token's experts and groups the work by expert; the shared expert is one of them if `shared`.
+fn rank(th: &Th, m: &Moe, b: &Buf, n: usize, shared: bool) {
     th.each(n, |t| unsafe {
-        let l = b.lg.sl(t * NE, NE);
-        let mut id: [u32; NE] = std::array::from_fn(|i| i as u32);
-        id.select_nth_unstable_by(NU - 1, |a, b| l[*b as usize].total_cmp(&l[*a as usize]).then(a.cmp(b)));
-        id[..NU].sort_unstable();
-        let mx = id[..NU].iter().fold(f32::MIN, |m, &e| m.max(l[e as usize]));
-        let ex: [f32; NU] = std::array::from_fn(|i| (l[id[i] as usize] - mx).exp());
-        let s: f32 = ex.iter().sum();
-        for i in 0..NU {
-            *b.route.at(t * NU + i) = (id[i], ex[i] / s);
+        b.route.sl(t * NU, NU).copy_from_slice(&eight(b.lg.sl(t * NE, NE)));
+        if shared {
+            *b.sg.at(t) = sigmoid(dot(m.sgate.as_ptr(), b.mix.at(t * D), D));
         }
-        *b.sg.at(t) = sigmoid(dot(m.sgate.as_ptr(), b.mix.at(t * D), D));
     });
     th.one(|| unsafe {
         let j = &mut b.jobs.sl(0, 1)[0];
@@ -969,7 +982,7 @@ fn route(th: &Th, m: &Moe, b: &Buf, n: usize) {
             for i in 0..n * NU {
                 add(id[i].0 as usize, id[i].1 as usize, i == 0 || id[i].0 != id[i - 1].0, &mut k);
             }
-            for t in 0..n {
+            for t in 0..if shared { n } else { 0 } {
                 add(NE, n * NU + t, t == 0, &mut k);
             }
             j.truncate(k);
@@ -985,7 +998,7 @@ fn route(th: &Th, m: &Moe, b: &Buf, n: usize) {
         for p in 0..n * NU {
             by[(*b.route.at(p)).0 as usize].push(p as u32);
         }
-        by.push((n * NU..n * NU + n).map(|p| p as u32).collect()); // the shared expert: everyone
+        by.push((n * NU..n * NU + if shared { n } else { 0 }).map(|p| p as u32).collect()); // the shared expert: everyone
         for (e, v) in by.iter().enumerate() {
             for v in v.chunks(if n > SMALL { 64 } else { SMALL }) {
                 j.push(Job { e, tk: v.to_vec(), p0: 0 });
@@ -1002,7 +1015,12 @@ fn route(th: &Th, m: &Moe, b: &Buf, n: usize) {
 }
 fn moe(th: &Th, m: &Moe, b: &Buf, n: usize, lp: &mut Lap) {
     route(th, m, b, n);
+    rank(th, m, b, n, true);
     lp.lap(7);
+    work(th, m, b, n, true, lp);
+}
+/// Works out the experts that `rank` picked, and sums them up in b.out.
+fn work(th: &Th, m: &Moe, b: &Buf, n: usize, shared: bool, lp: &mut Lap) {
     let jobs: &[Job] = unsafe { &*b.jobs.0 };
     let nj = jobs.len();
     let tok = |p: u32| if p as usize >= n * NU { p as usize - n * NU } else { p as usize / NU };
@@ -1013,6 +1031,11 @@ fn moe(th: &Th, m: &Moe, b: &Buf, n: usize, lp: &mut Lap) {
                 (Ex::K { down, .. }, true) if e < NE => return kq_vec(down, e, r * 2, r * 2 + 32, x, y),
                 (Ex::W { gu, .. }, false) if e < NE => &gu[e],
                 (Ex::W { down, .. }, true) if e < NE => &down[e],
+                #[cfg(gpu)]
+                (Ex::R(t), _) => {
+                    let k = if down { 2 } else { 1 };
+                    return w8_rows(pan_r(t, e, down), r * k, (r + 16) * k, x, y);
+                }
                 (_, false) => &m.sgu,
                 (_, true) => &m.sdown,
             };
@@ -1051,18 +1074,38 @@ fn moe(th: &Th, m: &Moe, b: &Buf, n: usize, lp: &mut Lap) {
             }
         });
     } else {
-        th.each(nj, |i| unsafe { expert_batch(th.sme, m, b, &jobs[i], tok) });
+        th.each(nj, |i| {
+            unsafe { expert_batch(th.sme, m, b, &jobs[i], tok) };
+            #[cfg(gpu)]
+            if !shared {
+                crate::gpu::heat::pause();
+            }
+        });
     }
     lp.lap(8);
+    // (with a card it adds them up)
+    if cfg!(gpu) && !shared && n <= SMALL {
+        return;
+    }
     th.each(n, |t| unsafe {
         let o = b.out.at(t * D);
         std::ptr::write_bytes(o, 0, D);
         for i in t * NU..(t + 1) * NU {
             axpy(o, (*b.route.at(i)).1, b.pair.at(i * D), D);
         }
-        axpy(o, *b.sg.at(t), b.pair.at((n * NU + t) * D), D);
+        if shared {
+            axpy(o, *b.sg.at(t), b.pair.at((n * NU + t) * D), D);
+        }
     });
     lp.lap(9);
+}
+/// Gate and up, or down, of an int8 expert's record.
+#[cfg(gpu)]
+fn pan_r(t: &Tab, e: usize, down: bool) -> Pan {
+    let p = record(t, e);
+    let z = crate::gpu::cache::parts(L);
+    let o = if down { z[0] + z[1] } else { 0 };
+    Pan { p: p.wrapping_add(o) as *const i8, cols: if down { 512 } else { D }, rs: p.wrapping_add(o + if down { z[2] } else { z[0] }) as *const f32 }
 }
 /// One expert over up to 64 tokens. Its weights are used as they are: the kernels unpack a piece once for all tokens.
 #[cfg(target_arch = "x86_64")]
@@ -1084,6 +1127,10 @@ unsafe fn expert_batch(_: bool, m: &Moe, b: &Buf, j: &Job, tok: impl Fn(u32) -> 
             _ if j.e == NE => w8_vec(&m.sgu, 0, 64, &x[..k], &y[..k]),
             Ex::W { gu, .. } => w8_vec(&gu[j.e], 0, 64, &x[..k], &y[..k]),
             Ex::K { gu, .. } => kq_vec(gu, j.e, 0, 64, &x[..k], &y[..k]),
+            #[cfg(gpu)]
+            Ex::R(t) => w8_rows(pan_r(t, j.e, false), 0, 64, &x[..k], &y[..k]),
+            #[cfg(not(gpu))]
+            Ex::R(_) => unreachable!(),
         }
         let no = std::ptr::null();
         let x: [Vx; 64] = std::array::from_fn(|v| {
@@ -1107,6 +1154,10 @@ unsafe fn expert_batch(_: bool, m: &Moe, b: &Buf, j: &Job, tok: impl Fn(u32) -> 
             _ if j.e == NE => w8_vec(&m.sdown, 0, D / 16, &x[..k], &y[..k]),
             Ex::W { down, .. } => w8_vec(&down[j.e], 0, D / 16, &x[..k], &y[..k]),
             Ex::K { down, .. } => kq_vec(down, j.e, 0, D / 16, &x[..k], &y[..k]),
+            #[cfg(gpu)]
+            Ex::R(t) => w8_rows(pan_r(t, j.e, true), 0, D / 16, &x[..k], &y[..k]),
+            #[cfg(not(gpu))]
+            Ex::R(_) => unreachable!(),
         }
     })
 }
@@ -1149,6 +1200,7 @@ unsafe fn expert_batch(sme: bool, m: &Moe, b: &Buf, j: &Job, tok: impl Fn(u32) -
             _ if j.e == NE => mul(sme, pan(&m.sgu), 0, 1024, x, gu, 1024),
             Ex::W { gu: w, .. } => mul(sme, pan(&w[j.e]), 0, 1024, x, gu, 1024),
             Ex::K { gu: w, .. } => go(w, x, gu, rs),
+            Ex::R(_) => unreachable!(),
         }
         for v in 0..k {
             silu_mul(gu.add(v * 1024), gu.add(v * 1024 + 512), 512);
@@ -1175,6 +1227,7 @@ unsafe fn expert_batch(sme: bool, m: &Moe, b: &Buf, j: &Job, tok: impl Fn(u32) -
             _ if j.e == NE => mul(sme, pan(&m.sdown), 0, D, x, dn, D),
             Ex::W { down, .. } => mul(sme, pan(&down[j.e]), 0, D, x, dn, D),
             Ex::K { down, .. } => go(down, x, dn, rs),
+            Ex::R(_) => unreachable!(),
         }
         for v in 0..k {
             std::ptr::copy_nonoverlapping(dn.add(v * D), b.pair.at(j.tk[v] as usize * D), D);
@@ -1201,18 +1254,23 @@ impl Ngram {
         std::array::from_fn(|i| self.at + (h[i / 8] % self.voc[i] + self.off[i]) as usize * 88)
     }
 }
-fn ngram(th: &Th, md: &Model, b: &Buf, st: &State, pos0: usize, n: usize, lp: &mut Lap) {
+/// The n-gram table's rows for n tokens from pos0 on, D numbers a token.
+fn rows(th: &Th, md: &Model, st: &State, pos0: usize, n: usize, o: P<f32>) {
     let g = &md.ng;
     let tab = md.g.maps[g.part].as_ref().unwrap().all();
-    let (ng, gs) = groups(n);
     let c = if n > SMALL { 1 } else { 16 };
     th.each(n * c, |i| unsafe {
         let (t, k) = (i / c, i % c);
         let r = g.rows(&st.toks, pos0 + t);
         for i in k * 16 / c..(k + 1) * 16 / c {
-            gguf::row(6, &tab[r[i]..r[i] + 88], b.emb.sl(t * D + i * 128, 128));
+            gguf::row(6, &tab[r[i]..r[i] + 88], o.sl(t * D + i * 128, 128));
         }
     });
+}
+fn ngram(th: &Th, md: &Model, b: &Buf, st: &State, pos0: usize, n: usize, lp: &mut Lap) {
+    let g = &md.ng;
+    rows(th, md, st, pos0, n, b.emb);
+    let (ng, gs) = groups(n);
     th.each(ng, |k| unsafe {
         for t in k * gs..(k * gs + gs).min(n) {
             b.qx.put(t, b.emb.at(t * D));
@@ -1404,7 +1462,10 @@ pub fn draft(
         });
     });
     let Some(seen) = seen else { return (0, 0.0) };
-    let l = unsafe { b.dl.sl(0, DRAFT + seen.panels.len() * 16) };
+    best(unsafe { b.dl.sl(0, DRAFT + seen.panels.len() * 16) }, seen)
+}
+/// The likeliest token of a draft's logits, and its probability.
+fn best(l: &[f32], seen: &Seen) -> (u32, f32) {
     let (i, mx) = l.iter().enumerate().fold((0, f32::MIN), |m, (i, &x)| if x > m.1 { (i, x) } else { m });
     let sum = unsafe { sum_exp(l, mx) };
     let id = if i < DRAFT { i as u32 } else { seen.panels[(i - DRAFT) / 16] * 16 + (i % 16) as u32 };

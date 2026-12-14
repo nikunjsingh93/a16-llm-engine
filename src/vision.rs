@@ -21,13 +21,13 @@ mod arch;
 use arch::*;
 
 /// channels, heads' width, heads, blocks, feed-forward width, patch side, merged channels, rows' width
-const N: usize = 1152;
-const HW: usize = N / NH;
-const NH: usize = 16;
+pub const N: usize = 1152;
+pub const HW: usize = N / NH;
+pub const NH: usize = 16;
 const NB: usize = 27;
-const FF: usize = 4304;
+pub const FF: usize = 4304;
 const PS: usize = 16;
-const M4: usize = 4 * N;
+pub const M4: usize = 4 * N;
 const OUT: usize = crate::load::D;
 /// the side of the learned position table
 const SIDE: usize = 48;
@@ -42,21 +42,21 @@ const HP: usize = HW.div_ceil(32) * 32;
 /// the pairs of a head's channels that the position turns: the first half of them by the row, the others by the column
 const PAIRS: usize = HW / 2;
 
-struct Block {
-    ln1: [Vec<f32>; 2],
-    ln2: [Vec<f32>; 2],
-    bias: [Vec<f32>; 4],
+pub struct Block {
+    pub ln1: [Vec<f32>; 2],
+    pub ln2: [Vec<f32>; 2],
+    pub bias: [Vec<f32>; 4],
     /// where qkv, out, up and down lie in the file
-    w: [String; 4],
+    pub w: [String; 4],
 }
 pub struct Tower {
     g: Gguf,
     conv: Vec<u16>,
     conv_b: Vec<f32>,
     pos: Vec<f32>,
-    blk: Vec<Block>,
-    post: [Vec<f32>; 2],
-    mm_b: [Vec<f32>; 2],
+    pub blk: Vec<Block>,
+    pub post: [Vec<f32>; 2],
+    pub mm_b: [Vec<f32>; 2],
 }
 /// The size a picture is read at: whole cells, its shape kept as well as they allow, between LEAST and `most` tokens.
 pub fn fit(w: usize, h: usize, most: usize) -> (usize, usize) {
@@ -161,7 +161,7 @@ impl Tower {
             g,
         })
     }
-    fn w(&self, n: &str) -> &[u16] {
+    pub fn w(&self, n: &str) -> &[u16] {
         let t = self.g.tensor(n);
         assert_eq!(t.ty, 1, "{n} is not f16");
         unsafe { std::slice::from_raw_parts(self.g.data(t).as_ptr() as *const u16, t.cols * t.rows) }
@@ -181,7 +181,8 @@ impl Tower {
         }
     }
     /// The rows of a picture whose sides are whole cells: one for each, left to right and top to bottom.
-    pub fn see(&self, pool: &Pool, nt: usize, p: &Pixmap) -> Vec<f32> {
+    /// `card` may do all but the first step: it is given the patches' rows, how many, and the turns of their places.
+    pub fn see(&self, pool: &Pool, nt: usize, p: &Pixmap, mut card: impl FnMut(&Tower, P<f32>, usize, &[f32]) -> Option<Vec<f32>>) -> Vec<f32> {
         assert!(p.w % CELL == 0 && p.h % CELL == 0 && p.w * p.h > 0);
         let (pw, ph) = (p.w / PS, p.h / PS);
         let n = pw * ph;
@@ -224,6 +225,12 @@ impl Tower {
                 x.iter_mut().zip(&self.conv_b).for_each(|(x, b)| *x += b);
                 self.place(a, b, pw, ph, x);
             });
+        });
+        let turns: Vec<f32> = cs.iter().flat_map(|(c, s)| c.iter().chain(s).copied()).collect();
+        if let Some(v) = card(self, x, n, &turns) {
+            return v;
+        }
+        pool.run(nt, &|th: &Th| {
             for b in &self.blk {
                 th.each(n, |t| unsafe { norm(x.at(t * N), y.at(t * N), &b.ln1) });
                 product(th, self.w(&b.w[0]), 3 * N, N, y, N, n, z, 3 * N, pk);
