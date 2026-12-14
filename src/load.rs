@@ -25,6 +25,14 @@ impl<T> P<T> {
     pub fn new(n: usize) -> P<T> {
         P(sys::alloc(n))
     }
+    /// Memory that a graphics chip beside the processor works on too, if there is one.
+    pub fn shared(n: usize) -> P<T> {
+        #[cfg(gpu)]
+        if let Some(v) = crate::radeon::vk::vk() {
+            return P(v.alloc(n));
+        }
+        P::new(n)
+    }
     #[inline(always)]
     pub fn at(&self, i: usize) -> *mut T {
         self.0.wrapping_add(i)
@@ -178,6 +186,8 @@ fn dense(g: &Gguf, names: &[String]) -> W8 {
         r0 += t.rows;
     }
     crate::model::card::lift(&mut w);
+    #[cfg(gpu)]
+    crate::radeon::vk::finish(&w);
     w
 }
 fn experts(g: &Gguf, l: usize) -> Ex {
@@ -229,6 +239,8 @@ fn experts(g: &Gguf, l: usize) -> Ex {
             });
             g.done(t);
         }
+        #[cfg(gpu)]
+        crate::radeon::vk::finish_experts(&w);
         w
     };
     Ex::K { gu: mk(&[ga, up]), down: mk(&[dn]) }

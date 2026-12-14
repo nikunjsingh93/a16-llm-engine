@@ -6,7 +6,8 @@ Lasting knowledge. What is going on right now is in [HANDOFF.md](HANDOFF.md).
 
 An inference engine for Qwen4-35B-A3B (Q4 GGUF) on an ASUS Zenbook A16, written from scratch to be as fast as possible there.
 It has a local server with a chat page and an OpenAI-style API. Since 2026-12-13 it also runs on an x86-64 Linux server (Ryzen 5 6600H, AVX2),
-and since 2026-12-14 on Linux laptops with a 4 GB NVIDIA card (ThinkPad P1, 16 GB).
+and since 2026-12-14 on Linux laptops with a 4 GB NVIDIA card (ThinkPad P1, 16 GB). On the server the processor's built-in graphics (Radeon, through
+Vulkan) helps reading.
 
 ## Technology Stack
 
@@ -32,8 +33,9 @@ and since 2026-12-14 on Linux laptops with a 4 GB NVIDIA card (ThinkPad P1, 16 G
 | `src/pool.rs`, `sys.rs`, `linux.rs` | pinned threads and barriers; Windows calls; the same for Linux |
 | `src/arm`, `src/x86` | the kernels of `kern`, `attn`, `delta` and `vision` for each processor, under the same names |
 | `src/gpu`, `src/nogpu.rs`, `build.rs` | the NVIDIA version (below); its stand-in elsewhere; the `gpu` switch, on for x86-64 Linux |
+| `src/radeon` | the built-in Radeon's share of long passes (below) |
 | `start.sh`, `settings-linux.txt`, `settings-nvidia.txt` | starting the server on Linux, without and with a card |
-| `tools/cardtest` | the test of a card's speed that came before |
+| `tools/cardtest`, `tools/radeontest` | the tests of a card's and of a built-in chip's speed that came before |
 | `tools/exact` | an early copy of the engine that can compute without 8-bit rounding: the reference for accuracy |
 | `tools/probe` | a benchmark of the machine (one file, `rustc -O -Ctarget-cpu=native`) |
 | `tests/tokens`, `tests/text` | token files (int32) and a long text |
@@ -119,6 +121,23 @@ Part of the x86-64 Linux build; used if the driver is there and the card fits (`
 - `gpu/eye.rs`: the vision tower, in the long passes' memory. `gpu/heat.rs`: rests when the processor nears `heat=`.
 - 4 threads, `block` at most 2048, at least 5 GB free to start. The launcher asks for 9 GB with a card, 26 without. The engine ends with its launcher.
 - Expected from `accuracy.sh`: KL 0.0886 and 0.0822, top-1 519 and 515 of 600, the same bits for 1, 3 and 4 a pass, one hash for all draft settings.
+
+## The built-in Radeon (x86-64 Linux)
+
+Part of the same build; used if `libvulkan.so.1` is there, no NVIDIA card is used, and an AMD chip inside the processor adds up packed int8 products in
+hardware (Vulkan 1.3). `card=off` leaves it out. It only works on passes of 32 tokens and more: writing stays on the processor.
+
+- It never changes a bit. Each product is split by rows (experts: by jobs), both sides form the same integer sums and round alike. `cargo test --release same_bits`
+  on that machine compares them; run it after any change to `src/radeon` or to the x86 kernels it copies (`w8_seg`, `kq_seg`, `gate4`, `silu_mul`, `quant`, `quant2`).
+- `radeon/vk.rs`: the driver's functions, memory, jobs, and the split, which it learns from how long both sides take. A job writes its number to memory when
+  done; the thread that handed it over watches for that.
+- `share.comp` (dense products; with `UP` the mixers' gates and mean), `expert.comp` (4, 5 and 6 bits, both halves), `act.comp` (between the halves), `exact.glsl`
+  (rounding). `scripts/spv.sh` compiles them (needs `glslc`); the `.spv` files are in the repository, so building needs only Rust.
+- **Memory must come from the driver** (`Vk::alloc`), not from the program: FINDINGS. It can't be swapped out, and past the kernel's limit
+  (`/sys/module/ttm/parameters/pages_limit`, usually half of all memory, whatever `mem_info_gtt_total` says) the whole machine stands still. So the engine
+  takes at most 0.8 of the limit (`most`): 13.1 GB on the server, which holds the dense part and the experts of about half the layers. The others'
+  experts stay with the processor.
+- When trying things there, run the engine under a guard that ends it when memory runs low.
 
 ## Development Commands
 

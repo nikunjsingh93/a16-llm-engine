@@ -1,0 +1,30 @@
+#version 460
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+// Y[t][r] = the sum over c of W[r][c] X[t][c], int8 by int8. A group makes 64 rows x 64 tokens, an invocation 8 x 8.
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer A { ivec4 W[]; };
+layout(binding = 1) readonly buffer B { ivec4 X[]; };
+layout(binding = 2) writeonly buffer C { float Y[]; };
+layout(push_constant) uniform P { uint rows, vecs, n, w0; };
+#ifndef K
+#define K 4
+#endif
+shared ivec4 sw[K][64], sx[K][64];
+void main() {
+  uint id = gl_LocalInvocationIndex, r0 = gl_WorkGroupID.x * 64, t0 = gl_WorkGroupID.y * 64, ri = (id & 7) * 8, ti = (id >> 3) * 8;
+  int a[8][8];
+  [[unroll]] for (int i = 0; i < 8; i++) [[unroll]] for (int j = 0; j < 8; j++) a[i][j] = 0;
+  for (uint c = 0; c < vecs; c += K) {
+    [[unroll]] for (uint k = 0; k < K; k++) { sw[k][id] = W[w0 + (r0 + id) * vecs + c + k]; sx[k][id] = X[(t0 + id) * vecs + c + k]; }
+    barrier();
+    [[unroll]] for (uint k = 0; k < K; k++) {
+      ivec4 p[8], q[8];
+      [[unroll]] for (int i = 0; i < 8; i++) { p[i] = sw[k][ri + i]; q[i] = sx[k][ti + i]; }
+      [[unroll]] for (int i = 0; i < 8; i++) [[unroll]] for (int j = 0; j < 8; j++)
+        a[i][j] += dotPacked4x8EXT(p[i].x, q[j].x) + dotPacked4x8EXT(p[i].y, q[j].y) + dotPacked4x8EXT(p[i].z, q[j].z) + dotPacked4x8EXT(p[i].w, q[j].w);
+    }
+    barrier();
+  }
+  [[unroll]] for (int i = 0; i < 8; i++) [[unroll]] for (int j = 0; j < 8; j++) Y[(t0 + ti + j) * rows + r0 + ri + i] = float(a[i][j]);
+}

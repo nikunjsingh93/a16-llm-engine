@@ -1,0 +1,33 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "exact.glsl"
+// Between an expert's halves, a slot a group: silu(gate) x up, then int8 in two planes with their scales and sums of 16, as `silu_mul`,
+// `quant` and `quant2` of x86/kern.rs do it.
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer I { int v[]; };
+layout(push_constant, std430) uniform P { F y; I x; O s; I b; I x2; O s2; I b2; float top; uint nought; }; // top: 127, which the driver must not know, or it takes short cuts that round otherwise
+shared float mx[64]; shared int part[2][64];
+// the same number, without the driver knowing: so it cannot merge the steps before and after
+vec4 same(vec4 v) { return uintBitsToFloat(floatBitsToUint(v) ^ nought); }
+int pack(ivec4 v) { return (v.x & 255) | (v.y & 255) << 8 | (v.z & 255) << 16 | v.w << 24; }
+void main() {
+  const uint id = gl_LocalInvocationIndex, t = gl_WorkGroupID.x;
+  precise vec4 g[2]; float m = 0;
+  [[unroll]] for (int i = 0; i < 8; i++) {
+    const uint at = t * 1024 + id * 8 + i; const float v = y.v[at];
+    precise float a = v * sig(v); precise float c = a * y.v[at + 512]; g[i / 4][i & 3] = c; m = max(m, abs(c));
+  }
+  mx[id] = m; barrier();
+  m = 0; for (int i = 0; i < 64; i++) m = max(m, mx[i]);
+  const float inv = m > 0 ? quo(top, m) : 0, sc = m > 0 ? by(m, 127, 7) : 0, k = sc > 0 ? quo(top * 2, sc) : 0;
+  int a = 0, a2 = 0;
+  [[unroll]] for (int i = 0; i < 2; i++) {
+    precise vec4 u = g[i] * inv; const vec4 q = roundEven(u); const ivec4 n = clamp(ivec4(q), -128, 127);
+    precise vec4 r = same(fma(same(-vec4(n)), vec4(sc), same(g[i]))); r *= k; const ivec4 n2 = clamp(ivec4(roundEven(r)), -128, 127);
+    x.v[t * 128 + id * 2 + i] = pack(n); x2.v[t * 128 + id * 2 + i] = pack(n2);
+    a += n.x + n.y + n.z + n.w; a2 += n2.x + n2.y + n2.z + n2.w;
+  }
+  part[0][id] = a; part[1][id] = a2; barrier();
+  if ((id & 1) == 0) { b.v[t * 32 + id / 2] = part[0][id] + part[0][id + 1]; b2.v[t * 32 + id / 2] = part[1][id] + part[1][id + 1]; }
+  if (id == 0) { s.v[t] = sc; s2.v[t] = sc > 0 ? by(sc, 254, 8) : 0; }
+}

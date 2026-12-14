@@ -178,7 +178,7 @@ impl Plane {
         let (m, k) = (n * cols, n * segs(cols));
         // (only ARM's kernels read packed groups)
         let (mp, kp) = if PACKED { (m, k) } else { (1, 1) };
-        Plane { q: P::new(m), pk: P::new(mp), s: P::new(k), ps: P::new(kp), b: P::new(m / 16) }
+        Plane { q: P::shared(m), pk: P::new(mp), s: P::shared(k), ps: P::new(kp), b: P::shared(m / 16) }
     }
     #[cfg(target_arch = "x86_64")]
     unsafe fn pack(&self, _: usize, _: usize) {}
@@ -282,6 +282,16 @@ pub struct Buf {
     qd: Q,
     /// the draft block's input, four rows a token
     qe: Q,
+    /// for a graphics chip beside the processor: the experts' work between their halves, a slot for a token with one of its
+    /// experts; the slots' pairs; what the chip's groups do
+    #[cfg(gpu)]
+    cg: P<f32>,
+    #[cfg(gpu)]
+    cq: Q,
+    #[cfg(gpu)]
+    cl: P<u32>,
+    #[cfg(gpu)]
+    ct: P<[u32; 4]>,
     /// draft logits
     dl: P<f32>,
     lo: P<f32>,
@@ -320,10 +330,20 @@ impl Buf {
         let two: u32 = std::env::var("TWO").ok().and_then(|v| v.parse().ok()).unwrap_or(7);
         let jobs = P::new(1);
         unsafe { std::ptr::write(jobs.0, Vec::new()) };
+        #[cfg(gpu)]
+        let c = if chip(n).is_some() { n * 9 } else { 1 };
         Buf {
             nmax: n,
-            res: P::new(n * D4),
-            xn: P::new(n * D4),
+            #[cfg(gpu)]
+            cg: P::shared(c * 1024),
+            #[cfg(gpu)]
+            cq: Q::new(c, 512, two & 4 != 0),
+            #[cfg(gpu)]
+            cl: P::shared(c),
+            #[cfg(gpu)]
+            ct: P::shared(c * 6),
+            res: P::shared(n * D4),
+            xn: P::shared(n * D4),
             q4: Q::new(n, D4, false),
             ql: Q::new(n, 256, two & 1 != 0),
             qx: Q::new(n, D, false),
@@ -331,12 +351,12 @@ impl Buf {
             qd: Q::new(SMALL * 9, 512, two & 4 != 0),
             qe: Q::new(n * 4, 2 * D, false),
             dl: P::new(VOCAB),
-            lo: P::new(n * LO),
-            mix: P::new(n * D),
-            big: P::new(n * BIG_R),
+            lo: P::shared(n * LO),
+            mix: P::shared(n * D),
+            big: P::shared(n * BIG_R),
             att: P::new(n * 2 * D),
-            out: P::new(n * D),
-            pair: P::new(n * 9 * D),
+            out: P::shared(n * D),
+            pair: P::shared(n * 9 * D),
             gu: P::new(SMALL * 9 * 1024),
             lg: P::new(n * NE),
             sel: P::new(n * TOP),
@@ -352,9 +372,9 @@ impl Buf {
             left: Box::leak(Box::new([const { AtomicU32::new(0) }; SMALL * 9])),
             logits: P::new(VOCAB * SMALL),
             emb: P::new(n * D),
-            key: P::new(n * D4),
+            key: P::shared(n * D4),
             kb: P::new(CHUNK.div_ceil(16) * 16 * crate::delta::KB),
-            val: P::new(n * D),
+            val: P::shared(n * D),
             prof: Box::leak(Box::default()),
         }
     }
@@ -411,6 +431,73 @@ fn pan(w: &W8) -> Pan {
     Pan { p: w.p, cols: w.cols, rs: w.rs.as_ptr() }
 }
 
+/// Whether a graphics chip beside the processor works on passes this long.
+#[cfg(gpu)]
+fn chip(n: usize) -> Option<&'static crate::radeon::vk::Vk> {
+    if n < 32 { None } else { crate::radeon::vk::vk() }
+}
+/// Gives that chip the first of a product's `all` parts, a multiple of `step`: says how many. The processor does the others
+/// next, calls `look` now and then, and then `join`.
+#[cfg(gpu)]
+fn share(th: &Th, w: &W8, n: usize, all: usize, step: usize, go: impl FnOnce(&crate::radeon::vk::Vk, usize)) -> usize {
+    let Some(v) = chip(n) else { return 0 };
+    if th.id == 0 {
+        v.split((w.rows, w.cols, n.next_multiple_of(64)), all, step);
+    }
+    th.barrier();
+    let k = v.cut();
+    if th.id == 0 {
+        go(v, k);
+    }
+    k
+}
+#[cfg(gpu)]
+fn look(th: &Th, n: usize) {
+    if th.id == 0 && let Some(v) = chip(n) {
+        v.look();
+    }
+}
+#[cfg(gpu)]
+fn join(th: &Th, n: usize) {
+    if let Some(v) = chip(n) {
+        th.one(|| v.join());
+    }
+}
+/// What the chip's programs need: y's row r of token t lies at r / 64 ya + t yb + r % 64.
+#[cfg(gpu)]
+fn args(v: &crate::radeon::vk::Vk, w: &W8, x: &Q, n: usize, y: P<f32>, ya: usize, yb: usize, xn: P<f32>) -> crate::radeon::vk::Args {
+    let (p, two) = (v.at(w.p), x.two.as_ref());
+    crate::radeon::vk::Args {
+        w: p,
+        rs: p + (w.padded() * w.cols) as u64,
+        x: v.at(x.a.q.0),
+        s: v.at(x.a.s.0),
+        x2: two.map_or(0, |z| v.at(z.q.0)),
+        s2: two.map_or(0, |z| v.at(z.s.0)),
+        y: v.at(y.0),
+        xn: v.at(xn.0),
+        cols: w.cols as u32,
+        n: n as u32,
+        ya: ya as u32,
+        yb: yb as u32,
+        two: two.is_some() as u32,
+    }
+}
+#[cfg(not(gpu))]
+fn look(_: &Th, _: usize) {}
+#[cfg(not(gpu))]
+fn join(_: &Th, _: usize) {}
+/// A whole product's rows of 64 that the chip does, and then is at.
+#[allow(unused_variables)]
+fn share_rows(th: &Th, w: &W8, x: &Q, n: usize, y: P<f32>, ya: usize, yb: usize) -> usize {
+    #[cfg(gpu)]
+    return share(th, w, n, w.padded() / 64, 1, |v, k| {
+        v.go(crate::radeon::vk::Prog::Mul, k, n.div_ceil(64), &args(v, w, x, n, y, ya, yb, P(std::ptr::null_mut())))
+    });
+    #[cfg(not(gpu))]
+    0
+}
+
 /// y[t] = w x[t] for all tokens, then a barrier.
 fn matmul(th: &Th, w: &W8, x: &Q, n: usize, y: P<f32>, stride: usize) {
     if n <= SMALL {
@@ -422,12 +509,15 @@ fn matmul(th: &Th, w: &W8, x: &Q, n: usize, y: P<f32>, stride: usize) {
     } else {
         // items small enough (a few million products) that no thread is waited for long
         let c = if w.cols <= 512 { 256 } else if w.cols <= 2048 { 64 } else { 32 };
-        let (nr, nv) = (w.padded().div_ceil(c), n.div_ceil(IV));
+        let r0 = share_rows(th, w, x, n, y, 64, stride) * 64;
+        let (nr, nv) = ((w.padded() - r0).div_ceil(c), n.div_ceil(IV));
         th.each(nr * nv, |i| unsafe {
-            let (r, v) = (i / nv * c, i % nv * IV);
+            look(th, n);
+            let (r, v) = (r0 + i / nv * c, i % nv * IV);
             let k = x.pk(v, (n - v).min(IV));
             mul(th.sme, pan(w), r, (r + c).min(w.padded()), k, y.at(v * stride + r), stride);
         });
+        join(th, n);
     }
 }
 /// res += out x scatter weights (the last block's, still in lo).
@@ -490,19 +580,32 @@ fn mix(th: &Th, m: &Mixer, b: &Buf, a: usize, n: usize, add: bool, lp: &mut Lap)
             })
         });
     } else {
-        th.each(n.div_ceil(32) * 4, |i| {
-            scratch(32 * D * 4, |s| unsafe {
-                let (v, c, s) = (i / 4 * 32, i % 4 * 512, s as *mut f32);
+        // (a chip's share ends at a multiple of 64 positions; else these are 512 wide)
+        #[allow(unused_mut)]
+        let (mut c0, mut w) = (0, 512);
+        #[cfg(gpu)]
+        if chip(n).is_some() {
+            c0 = 16 * share(th, &m.up, n, D / 16, 4, |v, k| {
+                v.go(crate::radeon::vk::Prog::Up, k, n.div_ceil(64), &args(v, &m.up, &b.ql, n, b.mix, 0, 0, b.xn))
+            });
+            w = 64;
+        }
+        let nc = (D - c0) / w;
+        th.each(n.div_ceil(32) * nc, |i| {
+            look(th, n);
+            scratch(32 * 4 * w * 4, |s| unsafe {
+                let (v, c, s) = (i / nc * 32, c0 + i % nc * w, s as *mut f32);
                 let k = (n - v).min(32);
                 for q in 0..4 {
                     let x = b.ql.pk(v, k);
-                    mul(th.sme, pan(&m.up), q * D + c, q * D + c + 512, x, s.add(q * 512), D);
+                    mul(th.sme, pan(&m.up), q * D + c, q * D + c + w, x, s.add(q * w), 4 * w);
                 }
                 for t in 0..k {
-                    step(v + t, c, 512, s.add(t * D));
+                    step(v + t, c, w, s.add(t * 4 * w));
                 }
             })
         });
+        join(th, n);
     }
     th.each(ng, |g| unsafe {
         for t in g * gs..(g * gs + gs).min(n) {
@@ -573,11 +676,14 @@ fn rec_batch(th: &Th, r: &Rec, b: &Buf, st: &State, ri: usize, n: usize, lp: &mu
     use crate::delta::*;
     let w = &r.qkvz;
     let nv = n.div_ceil(IV);
-    th.each(w.padded() / 64 * nv, |i| unsafe {
-        let (c, v) = (i / nv, i % nv * IV);
+    let c0 = share_rows(th, w, &b.qx, n, b.big, n * 64, 64);
+    th.each((w.padded() / 64 - c0) * nv, |i| unsafe {
+        look(th, n);
+        let (c, v) = (c0 + i / nv, i % nv * IV);
         let x = b.qx.pk(v, (n - v).min(IV));
         mul(th.sme, pan(w), c * 64, c * 64 + 64, x, b.big.at((c * n + v) * 64), 64);
     });
+    join(th, n);
     lp.lap(3);
     let (cur, to) = (st.cur, if st.spec { 1 - st.cur } else { st.cur });
     let (s0, s1) = (st.ssm[cur].at(ri * SSM), st.ssm[to].at(ri * SSM));
@@ -1005,7 +1111,8 @@ fn rank(th: &Th, m: &Moe, b: &Buf, n: usize, shared: bool) {
             }
         }
         // the longest first, so the last items to finish are short
-        j.sort_by_key(|j| std::cmp::Reverse(j.tk.len()));
+        // (and the shared expert before all, which a graphics chip can do in every layer)
+        j.sort_by_key(|j| (j.e != NE, std::cmp::Reverse(j.tk.len())));
         let mut p = 0;
         for j in j.iter_mut() {
             j.p0 = p;
@@ -1018,6 +1125,95 @@ fn moe(th: &Th, m: &Moe, b: &Buf, n: usize, lp: &mut Lap) {
     rank(th, m, b, n, true);
     lp.lap(7);
     work(th, m, b, n, true, lp);
+}
+/// Gives a graphics chip beside the processor the first of the jobs: says how many. The shared expert's are the first, and
+/// the others' only go to it if their layer's weights are where it sees them.
+#[cfg(gpu)]
+fn share_experts(th: &Th, m: &Moe, b: &Buf, n: usize, jobs: &[Job]) -> usize {
+    use crate::radeon::vk::*;
+    let (Some(v), true) = (chip(n), b.cq.two.is_some()) else { return 0 };
+    if th.id == 0 {
+        let on = match &m.ex {
+            Ex::K { gu, down } if v.has(gu.p) && v.has(down.p) => gu.bits * 8 + down.bits,
+            _ => 0,
+        };
+        let can = if on > 0 { jobs.len() } else { jobs.iter().take_while(|j| j.e == NE).count() };
+        // (a job has some work of its own, however few its tokens)
+        let cost = |j: &Job| j.tk.len() + 2;
+        let want = v.split((on, NE, n.next_multiple_of(64)), jobs.iter().map(cost).sum(), 1);
+        let (mut k, mut got) = (0, 0);
+        while k < can && got + cost(&jobs[k]) / 2 <= want {
+            got += cost(&jobs[k]);
+            k += 1;
+        }
+        v.take_up(got, k);
+    }
+    th.barrier();
+    let k = v.cut();
+    if th.id != 0 || k == 0 {
+        return k;
+    }
+    let (q, q2) = (&b.cq.a, b.cq.two.as_ref().unwrap());
+    let no = P(std::ptr::null_mut());
+    // the tiles of the first halves (512 rows by 8 slots), then of the second ones
+    let mut nt = [0; 2];
+    for (h, rows) in [2, 4].into_iter().enumerate() {
+        for j in jobs[..k].iter().filter(|j| j.e != NE) {
+            for s in (0..j.tk.len()).step_by(8) {
+                for r in 0..rows {
+                    unsafe { *b.ct.at(nt[0] + nt[1]) = [j.e as u32, r, (j.p0 + s) as u32, (j.tk.len() - s).min(8) as u32] };
+                    nt[h] += 1;
+                }
+            }
+        }
+    }
+    for j in &jobs[..k] {
+        unsafe { b.cl.sl(j.p0, j.tk.len()) }.copy_from_slice(&j.tk);
+    }
+    let last = &jobs[k - 1];
+    let slots = last.p0 + last.tk.len();
+    let ex = |w: &Kq| ExArgs {
+        w: v.at(w.p),
+        rs: v.at(w.p) + (w.stride * NE) as u64,
+        x: v.at(b.qx.a.q.0),
+        s: v.at(b.qx.a.s.0),
+        b: v.at(b.qx.a.b.0),
+        x2: 0,
+        s2: 0,
+        b2: 0,
+        y: v.at(b.cg.0),
+        list: v.at(b.cl.0),
+        tiles: v.at(b.ct.0),
+        cols: w.cols as u32,
+        rows: w.rows as u32,
+        stride: (w.stride / 16) as u32,
+        two: 0,
+        first: 0,
+    };
+    // the shared expert's tokens lie side by side
+    let each = |f: &dyn Fn(&Job, usize)| jobs[..k].iter().filter(|j| j.e == NE).for_each(|j| f(j, j.tk[0] as usize - n * NU));
+    v.job(|c| {
+        each(&|j, t| {
+            let a = args(v, &m.sgu, &b.qx.from(t), j.tk.len(), P(b.cg.at(j.p0 * 1024)), 64, 1024, no);
+            c.run(Prog::Mul, 16, 1, &a);
+        });
+        if let (Ex::K { gu, .. }, true) = (&m.ex, nt[0] > 0) {
+            c.run(expert(gu.bits, false), nt[0], 1, &ex(gu));
+        }
+        c.then();
+        let a = ActArgs { y: v.at(b.cg.0), x: v.at(q.q.0), s: v.at(q.s.0), b: v.at(q.b.0), x2: v.at(q2.q.0), s2: v.at(q2.s.0), b2: v.at(q2.b.0), top: 127.0, nought: 0 };
+        c.run(Prog::Act, slots, 1, &a);
+        c.then();
+        each(&|j, t| {
+            let a = args(v, &m.sdown, &b.cq.from(j.p0), j.tk.len(), P(b.pair.at((n * NU + t) * D)), 64, D, no);
+            c.run(Prog::Mul, 32, 1, &a);
+        });
+        if let (Ex::K { down, .. }, true) = (&m.ex, nt[1] > 0) {
+            let e = ExArgs { x: a.x, s: a.s, b: a.b, x2: a.x2, s2: a.s2, b2: a.b2, y: v.at(b.pair.0), two: 1, first: nt[0] as u32, ..ex(down) };
+            c.run(expert(down.bits, true), nt[1], 1, &e);
+        }
+    });
+    k
 }
 /// Works out the experts that `rank` picked, and sums them up in b.out.
 fn work(th: &Th, m: &Moe, b: &Buf, n: usize, shared: bool, lp: &mut Lap) {
@@ -1074,13 +1270,24 @@ fn work(th: &Th, m: &Moe, b: &Buf, n: usize, shared: bool, lp: &mut Lap) {
             }
         });
     } else {
-        th.each(nj, |i| {
-            unsafe { expert_batch(th.sme, m, b, &jobs[i], tok) };
-            #[cfg(gpu)]
-            if !shared {
-                crate::gpu::heat::pause();
+        #[allow(unused_mut)]
+        let mut k = 0;
+        #[cfg(gpu)]
+        if shared {
+            k = share_experts(th, m, b, n, jobs);
+        }
+        th.each(nj - k, |i| {
+            if shared {
+                look(th, n);
             }
+            unsafe { expert_batch(th.sme, m, b, &jobs[k + i], tok) };
+            // (does nothing where no temperature is watched)
+            #[cfg(gpu)]
+            crate::gpu::heat::pause();
         });
+        if shared {
+            join(th, n);
+        }
     }
     lp.lap(8);
     // (with a card it adds them up)

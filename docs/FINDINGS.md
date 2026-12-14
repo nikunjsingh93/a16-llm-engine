@@ -257,7 +257,44 @@ memory holds as many as fit (11.6 GB, about half). Everything below was measured
 - **A trap**: the engine is a process of the launcher's, and once outlived it. Two models then filled the memory, and Linux ended one. Now the engine
   follows its launcher (`launcher=`), and refuses to start with less than 5 GB free.
 
+## Would the server's built-in graphics help reading? (a test, no engine, 2026-12-14)
+
+`tools/radeontest` multiplies int8 matrices of the model's size with Vulkan (`glslc --target-env=vulkan1.3 -O -DK=8 mm.comp -o mm.spv; gcc -O2 vk.c -o vk -lvulkan;
+./vk mm.spv 30 512`) on the Ryzen 5 6600H's Radeon (6 units, 1.9 GHz). Sums checked against plain ones.
+
+- 761 G products a second, against 390 on the six cores. Beside the engine reading a 4k prompt it still does 720 to 743, and the engine still reads at 87 to 89.
+- Where a token's 11.1 ms of reading go there: the dense products 5.8, the experts 3.5, attention's core 0.8, the rest 1.1.
+- So by calculation: each dense product shared by both, about 135 tokens a second; the experts shared too, 150 to 190 (213 with nothing lost).
+  Not tested: 4-bit experts on it, the many small handovers (about 480 a block), weights shared in the engine's own layout.
+- Heat: both at work settle at 88 C and about 46 W after 100 s, against 75 to 77 C; the graphics clock then falls by about a tenth.
+- Larger pieces, reading without shared memory, or 128 threads a group were all slower.
+- Writing would not gain: it waits for the memory both share.
+
+## The server's built-in graphics helps reading (2026-12-14)
+
+Ryzen 5 6600H, Radeon 660M, Mesa 26.2.4; the 3,988-token prompt, the same bits throughout (logits, 300 written tokens, 600 rows of logits with the chip on and off):
+
+| | tokens a second | us a token: dense products, experts |
+|---|---|---|
+| the processor alone, 256 at a time | 85 | 5,900, 3,830 |
+| dense products shared | 120 | 2,690, 3,820 |
+| experts shared in about half the layers, the shared expert in all | 139 | 2,560, 2,840 |
+| the same, 512 at a time | 148 | 2,220, 2,660 |
+
+- Through the server: 16k tokens at 142, 53k at 135. Writing is the processor's alone and about 1 to 3% slower than before (weights in 4 KB pages). At 24,000 tokens
+  read in a row: 82 C, about 32 W, no slowdown. `heat=72` held 72 C at 106 tokens a second.
+- **Whose memory**: with 8 GB of the program's own memory shared (`VK_EXT_external_memory_host`), handing over an empty job took 6.1 ms, as the kernel walks
+  its pages each time; with the driver's memory 13 us, and 25 us until its mark is seen. The processor reads the driver's about 10% slower in one thread.
+- **A trap that froze the machine**: with all experts in the driver's memory (about 22 GB) it stopped answering and had to be restarted. The chip claimed 25.8 GB (`amdgpu.gttsize`),
+  but the kernel's own limit (`ttm.pages_limit`) was 16.4. Now the engine stays below 0.8 of the smaller one.
+- **Rounding**: RADV's division is a step off now and then, and it merges steps around `fma` although the source says `precise`. Such a fault
+  showed in one of some 30,000 vectors. What works: quotients worked out in integers, and numbers passed through an xor with a zero it does not know.
+- A build without `.cargo/config.toml` runs, but so slowly that it looks stuck: the vector instructions are then calls.
+
 ## Ideas not tried
+
+- The server: a higher `ttm.pages_limit` (a boot setting) would let the chip share the experts of all layers: by calculation 160 to 170 tokens a second. That memory
+  can't be swapped out, so other programs would have less to fall back on.
 
 - The NVIDIA version: keeping the pools picked lately on the card in long chats. Little is left to gain: about 3 ms of a 52 ms pass.
 

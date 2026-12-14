@@ -24,5 +24,12 @@ most = 1024
 # Tokens guessed ahead when writing, 0 to 3.
 drafts = 3
 
-# Tokens read at once (256 to 4096). More reads up to 3% faster, but a stopped request holds up the next one for longer.
-block = 256
+# Tokens read at once (256 to 4096). More reads up to 3% faster (with a graphics chip, 512 about 7% faster than 256), but a stopped
+# request holds up the next one for longer.
+block = 512
+
+# Where the processor has an AMD graphics chip in it, that helps reading: remove the # from the next line to do without it.
+# card = off
+
+# With that help: the hottest the processor may get, in degrees C (it reads slower then). 0: no limit but its own.
+heat = 94

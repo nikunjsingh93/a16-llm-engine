@@ -18,6 +18,10 @@ service `a16`, in place of a llama.cpp launcher (`models-launcher`, disabled), w
 
 ## Recently Completed
 
+- The server's built-in Radeon helps reading (`src/radeon`, in `main`): 148 tokens a second instead of 85, the same bits. Installed there on 2026-12-14 with
+  `block = 512`; the former program, settings and sources are in `~/a16-backup` on it. Checked: `cargo test` (12), `api.py`, `agent.py`, `longchat.py`, a 53k chat
+  (2.4 GB free at the least), a picture, a request with the key. The Zenbook gives its old bits. Not tested: the ThinkPad with this code; hours of use.
+
 - With an NVIDIA card, keys in the computer's memory are fetched 128 bytes at a time (`keyf`), the same bits; and the cause of the slow long chats on the P1, its
   firmware's power limit (FINDINGS). `accuracy.sh` there: the same figures. Installed on the P1, with a 92k context (not filled: 59k was) and `tools/thinkpad`'s timer.
 
@@ -75,7 +79,7 @@ On the ThinkPad P1, its processor held to 60% of its top clock:
 - Hottest 83 C, least free memory 1.2 GB. Not tested: the full clock with `heat=` alone, hours of use, a restart, the chat page in a browser.
 
 The other machines, against `main`: the Zenbook and the Ryzen server give the same bits (logits of 600 rows, a 4k prompt, 300 tokens written) at the same speed;
-`cargo test --release` passes on both; on the Zenbook `accuracy.sh`, `api.py` and `longchat.py` too. The server there runs the old build still.
+`cargo test --release` passes on both; on the Zenbook `accuracy.sh`, `api.py` and `longchat.py` too. The server there runs this version since 2026-12-14.
 
 ## Verification, Linux version (2026-12-13)
 

@@ -2,7 +2,7 @@
 
 An LLM inference engine written from scratch in Rust for exactly **one model**: Qwen4-35B-A3B at Q4, on
 an ASUS Zenbook A16 (Snapdragon X2 Elite Extreme, 48 GB), and since on [a Linux server](#on-a-linux-server-x86-64-with-avx2) and on [Linux laptops with a 4 GB NVIDIA card](#on-a-linux-laptop-with-a-4-gb-nvidia-card) too.
-It has no dependencies, and uses the CPU only, except on those laptops. A chat page and
+It has no dependencies, and uses the CPU only, except on those laptops and for reading on that server. A chat page and
 an OpenAI-style API are built in, and both take pictures.
 
 ## Speed
@@ -62,12 +62,17 @@ its own. Tokens a second there, with the same model file:
 
 | | llama.cpp b12973 | this engine |
 |---|---|---|
-| Reading | 42 | **86–93** |
+| Reading | 42 | **135–148** (85 without the graphics chip) |
 | Writing, benchmark texts | 11.4 | **18–19** (14 without drafts; 27 on one text) |
 | Writing, chat prompts through the server | not measured | **20–25** |
 
 llama.cpp was measured with its own benchmark and without drafting, not with the same prompts. Accuracy is the same as on the laptop: KL 0.089 on
-both texts. It takes 21 to 24 s to load, about 25 GB of memory, and reached 77 °C. With Rust and a C compiler installed:
+both texts. It takes 24 to 27 s to load, about 25 GB of memory, and reached 82 °C (77 °C without the chip).
+
+The graphics chip inside that processor (Radeon 660M) takes a share of the work when reading, through Vulkan, and changes no result by a bit. It needs
+Mesa's Vulkan driver and a user who may use it (group `render`); without them, or with `card = off`, the processor does it all. The figures are for 512 tokens at a time (`block`).
+
+With Rust and a C compiler installed:
 
 ```bash
 cargo build --release
@@ -168,7 +173,7 @@ may be written as `128k`; a wrong line is named and nothing starts. Options can 
 | `follow=` | 1 in start.cmd, else 0 | 1: the server ends when the program that started it ends |
 | `block=` | 2048 | tokens read at a time |
 | `pt=`, `dt=` | 18, 12 | threads for reading and for writing |
-| `card=`, `ram=`, `heat=` | on, 0, 94 | with an NVIDIA card only: `off` leaves it out; GB of memory for experts (0: what is free); the hottest the processor may get, in °C (0: no limit) |
+| `card=`, `ram=`, `heat=` | on, 0, 94 | with an NVIDIA card or a built-in Radeon: `off` leaves it out; GB of memory for experts (NVIDIA only; 0: what is free); the hottest the processor may get, in °C (0: no limit) |
 
 If the linker fails with error 1104, the folder's path is too long: clone to a shorter one.
 

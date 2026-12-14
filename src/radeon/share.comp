@@ -1,0 +1,75 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "exact.glsl"
+// Dense int8 products on a graphics chip that shares the processor's memory, with the same integer sums and the same rounding as
+// x86/kern.rs, so that it does not matter which rows are worked out where.
+// Weights lie in panels of 16 rows, 4 columns of each row at a time (see ../kern.rs), vectors as plain rows.
+// A group makes 64 rows x 64 tokens, an invocation 8 x 8. UP: the rows are 16 positions of each of the four streams' gates, and
+// what goes out is the gated mean of the streams (`gate4`).
+layout(local_size_x = 64) in;
+// y: row r of token t goes to y[r / 64 * ya + t * yb + r % 64]
+layout(push_constant, std430) uniform P { I4 w; F rs; I4 x; F s; I4 x2; F s2; O y; F xn; uint cols, n, ya, yb, two; };
+const uint K = 8;
+shared ivec4 sw[K * 4][16], sx[K][64];
+
+void main() {
+  const uint id = gl_LocalInvocationIndex, t0 = gl_WorkGroupID.y * 64, ti = (id >> 3) * 8, g8 = id & 7;
+  const uint seg = min(cols, 512), ns = cols / seg;
+#ifdef UP
+  const uint c0 = gl_WorkGroupID.x * 16;
+  #define PANEL(p) ((p) * 128 + gl_WorkGroupID.x)
+  // row i of an invocation: stream i / 2, position 2 g8 + i % 2
+  #define ROW(i) ((i) / 2 * 16 + g8 * 2 + (i) % 2)
+#else
+  const uint r0 = gl_WorkGroupID.x * 64;
+  #define PANEL(p) (gl_WorkGroupID.x * 4 + (p))
+  #define ROW(i) (g8 * 8 + (i))
+#endif
+  precise float f[8][8];
+  [[unroll]] for (int i = 0; i < 8; i++) [[unroll]] for (int j = 0; j < 8; j++) f[i][j] = 0;
+  for (uint g = 0; g < ns; g++) for (uint pl = 0; pl <= two; pl++) {
+    int a[8][8];
+    [[unroll]] for (int i = 0; i < 8; i++) [[unroll]] for (int j = 0; j < 8; j++) a[i][j] = 0;
+    for (uint c = 0; c < seg / 16; c += K) {
+      const uint c1 = g * seg / 16 + c;
+      [[unroll]] for (uint k = 0; k < K; k++) {
+        sw[k * 4 + (id >> 2 & 3)][id / 16 * 4 + (id & 3)] = w.v[PANEL(id / 16) * cols + (c1 + k) * 16 + (id & 15)];
+        const uint t = t0 + id, at = t * (cols / 16) + c1 + k;
+        sx[k][id] = t < n ? (pl == 0 ? x.v[at] : x2.v[at]) : ivec4(0);
+      }
+      barrier();
+      [[unroll]] for (uint k = 0; k < K; k++) {
+        ivec4 q[8];
+        [[unroll]] for (int j = 0; j < 8; j++) q[j] = sx[k][ti + j];
+        [[unroll]] for (int b = 0; b < 4; b++) {
+#ifdef UP
+          [[unroll]] for (int i = 0; i < 8; i += 2) { const uint r = ROW(i); const ivec4 p = sw[k * 4 + b][r / 4];
+            [[unroll]] for (int u = 0; u < 2; u++) [[unroll]] for (int j = 0; j < 8; j++) a[i + u][j] += dotPacked4x8EXT(p[(r + u) & 3], q[j][b]); }
+#else
+          [[unroll]] for (int i = 0; i < 8; i += 4) { const ivec4 p = sw[k * 4 + b][g8 * 2 + i / 4];
+            [[unroll]] for (int u = 0; u < 4; u++) [[unroll]] for (int j = 0; j < 8; j++) a[i + u][j] += dotPacked4x8EXT(p[u], q[j][b]); }
+#endif
+        }
+      }
+      barrier();
+    }
+    float m[8];
+    [[unroll]] for (int j = 0; j < 8; j++) { const uint t = min(t0 + ti + j, n - 1); m[j] = pl == 0 ? s.v[t * ns + g] : s2.v[t * ns + g]; }
+    [[unroll]] for (int i = 0; i < 8; i++) {
+      const uint r = ROW(i); const float z = rs.v[(PANEL(r / 16) * ns + g) * 16 + r % 16];
+      [[unroll]] for (int j = 0; j < 8; j++) { precise float t = float(a[i][j]) * z; f[i][j] = fma(t, m[j], f[i][j]); }
+    }
+  }
+  [[unroll]] for (int j = 0; j < 8; j++) {
+    const uint t = t0 + ti + j; if (t >= n) break;
+#ifdef UP
+    [[unroll]] for (int u = 0; u < 2; u++) {
+      const uint c = c0 + g8 * 2 + u; precise float o = 0;
+      [[unroll]] for (int k = 0; k < 4; k++) o = fma(xn.v[(t * 4 + k) * 2048 + c], sig(f[k * 2 + u][j]), o);
+      o *= 0.25; y.v[t * 2048 + c] = o;
+    }
+#else
+    [[unroll]] for (int i = 0; i < 8; i++) y.v[gl_WorkGroupID.x * ya + t * yb + g8 * 8 + i] = f[i][j];
+#endif
+  }
+}

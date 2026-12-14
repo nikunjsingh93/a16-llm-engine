@@ -6,6 +6,8 @@ mod gate;
 mod gguf;
 #[cfg(gpu)]
 mod gpu;
+#[cfg(gpu)]
+mod radeon;
 mod image;
 mod json;
 mod kern;
@@ -101,6 +103,9 @@ fn conf() -> run::Conf {
         gpu::heat::watch(num("heat", 94));
         // (longer passes take memory of the card that chats need)
         block = block.min(2048);
+    } else if let Some(v) = radeon::vk::vk() {
+        println!("{} helps reading", v.name);
+        gpu::heat::watch(num("heat", 94));
     }
     let gb = arg("ram").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
     (pt, dt) = (num("pt", pt), num("dt", dt));
@@ -114,6 +119,8 @@ fn prof(b: &Buf, n: usize) {
     #[cfg(gpu)]
     if let Some(c) = gpu::cuda::cu() {
         c.tell();
+    } else if let Some(v) = radeon::vk::vk() {
+        v.tell();
     }
 }
 fn top(l: &[f32]) -> u32 {

@@ -17,7 +17,11 @@ unsafe impl Send for W8 {}
 impl W8 {
     pub fn new(rows: usize, cols: usize) -> W8 {
         let r = rows.div_ceil(32) * 32;
-        W8 { rows, cols, p: crate::sys::alloc(r * cols), rs: vec![0.0; r * segs(cols)], dev: Default::default() }
+        #[allow(unused_mut)]
+        let mut p = None;
+        #[cfg(gpu)]
+        if crate::radeon::vk::vk().is_some() { p = crate::radeon::vk::weights(r, cols); }
+        W8 { rows, cols, p: p.unwrap_or_else(|| crate::sys::alloc(r * cols)), rs: vec![0.0; r * segs(cols)], dev: Default::default() }
     }
     pub fn padded(&self) -> usize { self.rows.div_ceil(32) * 32 }
     /// Writes row r from f32.
@@ -58,7 +62,11 @@ pub const fn shift(bits: usize) -> i32 { if bits == 5 { 6 } else { 5 } }
 impl Kq {
     pub fn new(bits: usize, rows: usize, cols: usize, n: usize) -> Kq {
         let stride = rows / 16 * (cols / 32) * sub_bytes(bits);
-        Kq { bits, rows, cols, stride, p: crate::sys::alloc(stride * n), rs: vec![0.0; rows * n * segs(cols)], tab: None, off: 0 }
+        #[allow(unused_mut)]
+        let mut p = None;
+        #[cfg(gpu)]
+        if crate::radeon::vk::vk().is_some() { p = crate::radeon::vk::experts(stride * n, rows * n * segs(cols)); }
+        Kq { bits, rows, cols, stride, p: p.unwrap_or_else(|| crate::sys::alloc(stride * n)), rs: vec![0.0; rows * n * segs(cols)], tab: None, off: 0 }
     }
     /// Expert e's data and scales.
     ///
