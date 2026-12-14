@@ -13,7 +13,8 @@ engines have been compared in two short rounds.
 The same engine also runs on an x86-64 Linux server, behind a launcher, and is in use there. Branch `wvx` was merged into `main` on
 2026-12-14: one code base, and the build picks the processor's kernels.
 
-Branch `cuda` adds a version for Linux laptops with a 4 GB NVIDIA card, finished and tested on a ThinkPad P1 with 16 GB.
+The version for Linux laptops with a 4 GB NVIDIA card is in `main` too (merged 2026-12-14). On the owner's ThinkPad P1 it runs at boot as the user
+service `a16`, in place of a llama.cpp launcher (`models-launcher`, disabled), with its settings in a file outside the repository.
 
 ## Recently Completed
 
@@ -151,7 +152,7 @@ Earlier in the same session, with the same engine code:
 ## Next Steps
 
 - The NVIDIA version: try the second laptop (same card, 32 GB): build, `./start.sh`, `accuracy.sh`, then speed and heat. Nothing should need a change.
-  Replacing the P1's present launcher, and a lower clock that lasts past a restart, are the owner's to decide.
+  On the P1, the lower clock must be set again after a restart unless the owner made it permanent.
 0. On the server: a reboot, a chat that fills 64k (watch the free memory: 4.3 GB with the model loaded), and experts at the memory's speed
    (FINDINGS, ideas).
 1. Other quantizations only if the owner wants them. Unsloth's UD-Q4_K_M (the original weights, 35.2 GB, 4.99 bits a weight against
