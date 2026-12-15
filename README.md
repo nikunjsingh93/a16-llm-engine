@@ -5,6 +5,66 @@ an ASUS Zenbook A16 (Snapdragon X2 Elite Extreme, 48 GB), and since on [a Linux 
 It has no dependencies, and uses the CPU only, except on those laptops and for reading on that server. A chat page and
 an OpenAI-style API are built in, and both take pictures.
 
+## Download a build
+
+[Releases](https://github.com/nikunjsingh93/a16-llm-engine/releases) has zips with the engine built, so nothing has to be
+compiled. Unzip one, put the model's files in that folder (both `.gguf` parts, and the `mmproj` file for pictures), and start it:
+`start.cmd` on Windows, `./start.sh` on Linux. Then open <http://127.0.0.1:8190>.
+
+| Zip | For | Built on |
+|---|---|---|
+| `a16-windows-arm64.zip` | Windows 11 on a Snapdragon X2 (needs SME; not for the X1) | the Snapdragon X2 Elite Extreme above |
+
+Each build is made for the processor it was built on (`target-cpu=native`), so it may not start on a different one: build it
+yourself (below) if it does not.
+
+## Run it
+
+```powershell
+git clone https://github.com/nikunjsingh93/a16-llm-engine
+cd a16-llm-engine
+cargo build --release
+```
+
+Put the model's files in this same folder: both `.gguf` parts, and the `mmproj` file if you want pictures. Nothing has to be
+converted or set. Then start it and open <http://127.0.0.1:8190> after about 20 to 45 seconds:
+
+```powershell
+.\start.cmd
+```
+
+Files you keep elsewhere are found too if they are in `Documents\Models\Qwen4-35B-Atomic`, or if `A16_MODEL` names the first part.
+
+Ctrl+C or closing the window stops it; nothing is left running. **To change the context length, port and so on, edit [settings.txt](settings.txt)** and start it again. Numbers
+may be written as `128k`; a wrong line is named and nothing starts. Options can also go after the command, and win over the file:
+`.\start.cmd ctx=65536 drafts=0`.
+
+| Option | Default | |
+|---|---|---|
+| `port=` | 8190 | |
+| `ctx=` | 128k in settings.txt, else 32768 | the longest chat, in tokens, up to 262144 (filled only up to 131072 in tests) |
+| `drafts=` | 3 | the most tokens guessed ahead when writing; 0 turns drafting off |
+| `mmproj=` | the `mmproj*` file beside the model | the vision file; `off` for none |
+| `most=` | 1024 | the most tokens a picture may take (64 to 4096); larger pictures are scaled down |
+| `follow=` | 1 in start.cmd, else 0 | 1: the server ends when the program that started it ends |
+| `block=` | 2048 | tokens read at a time |
+| `pt=`, `dt=` | 18, 12 | threads for reading and for writing |
+| `card=`, `ram=`, `heat=` | on, 0, 94 | with an NVIDIA card or a built-in Radeon: `off` leaves it out; GB of memory for experts (NVIDIA only; 0: what is free); the hottest the processor may get, in °C (0: no limit) |
+
+If the linker fails with error 1104, the folder's path is too long: clone to a shorter one.
+
+## What you need
+
+- A Snapdragon X2 Elite Extreme laptop (18 cores, SME, i8mm) with 48 GB, running Windows 11. The thread layout is fixed to
+  this chip; other ARM chips are untested. (Or one of the Linux machines below.)
+- About 24 GB of free memory (30 GB for a full 128k context) and 39 GB of disk, on an SSD.
+- The model as GGUF in two parts. It was made and tested with
+  `Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf` and its second part (the "Atomic" Q4_K_M). The model is not
+  in this repository: it is AtomicChat's AD-Q4_K_M on Hugging Face. Other Qwen4-35B-A3B files work only if their tensors have the types described in
+  [.ai/PROJECT.md](.ai/PROJECT.md).
+- For pictures, its vision file, `mmproj-Qwen4-35B-A3B-F16.gguf`, in the same folder. Without it the engine reads text only.
+- To build: [Rust](https://rustup.rs) for `aarch64-pc-windows-msvc` and the Visual Studio C++ build tools for ARM64.
+
 ## Speed
 
 Against [ToRc](https://github.com/Rendeverance/ToRc) v0.1.12 (CPU, GPU and NPU) and
@@ -129,66 +189,6 @@ echo 60 | sudo tee /sys/devices/system/cpu/intel_pstate/max_perf_pct     # until
 
 This ThinkPad's firmware also lowers the processor to 5 W when the board gets hot, and forgets to undo it, which halves the writing speed. `tools/thinkpad` holds a small
 systemd timer that has the limit set anew once the laptop has cooled.
-
-## What you need
-
-- A Snapdragon X2 Elite Extreme laptop (18 cores, SME, i8mm) with 48 GB, running Windows 11. The thread layout is fixed to
-  this chip; other ARM chips are untested. (Or one of the Linux machines above.)
-- About 24 GB of free memory (30 GB for a full 128k context) and 39 GB of disk, on an SSD.
-- The model as GGUF in two parts. It was made and tested with
-  `Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf` and its second part (the "Atomic" Q4_K_M). The model is not
-  in this repository: it is AtomicChat's AD-Q4_K_M on Hugging Face. Other Qwen4-35B-A3B files work only if their tensors have the types described in
-  [.ai/PROJECT.md](.ai/PROJECT.md).
-- For pictures, its vision file, `mmproj-Qwen4-35B-A3B-F16.gguf`, in the same folder. Without it the engine reads text only.
-- To build: [Rust](https://rustup.rs) for `aarch64-pc-windows-msvc` and the Visual Studio C++ build tools for ARM64.
-
-## Download a build
-
-[Releases](https://github.com/nikunjsingh93/a16-llm-engine/releases) has zips with the engine built, so nothing has to be
-compiled. Unzip one, put the model's files in that folder (both `.gguf` parts, and the `mmproj` file for pictures), and start it:
-`start.cmd` on Windows, `./start.sh` on Linux. Then open <http://127.0.0.1:8190>.
-
-| Zip | For | Built on |
-|---|---|---|
-| `a16-windows-arm64.zip` | Windows 11 on a Snapdragon X2 (needs SME; not for the X1) | the Snapdragon X2 Elite Extreme above |
-
-Each build is made for the processor it was built on (`target-cpu=native`), so it may not start on a different one: build it
-yourself (below) if it does not.
-
-## Run it
-
-```powershell
-git clone https://github.com/nikunjsingh93/a16-llm-engine
-cd a16-llm-engine
-cargo build --release
-```
-
-Put the model's files in this same folder: both `.gguf` parts, and the `mmproj` file if you want pictures. Nothing has to be
-converted or set. Then start it and open <http://127.0.0.1:8190> after about 20 to 45 seconds:
-
-```powershell
-.\start.cmd
-```
-
-Files you keep elsewhere are found too if they are in `Documents\Models\Qwen4-35B-Atomic`, or if `A16_MODEL` names the first part.
-
-Ctrl+C or closing the window stops it; nothing is left running. **To change the context length, port and so on, edit [settings.txt](settings.txt)** and start it again. Numbers
-may be written as `128k`; a wrong line is named and nothing starts. Options can also go after the command, and win over the file:
-`.\start.cmd ctx=65536 drafts=0`.
-
-| Option | Default | |
-|---|---|---|
-| `port=` | 8190 | |
-| `ctx=` | 128k in settings.txt, else 32768 | the longest chat, in tokens, up to 262144 (filled only up to 131072 in tests) |
-| `drafts=` | 3 | the most tokens guessed ahead when writing; 0 turns drafting off |
-| `mmproj=` | the `mmproj*` file beside the model | the vision file; `off` for none |
-| `most=` | 1024 | the most tokens a picture may take (64 to 4096); larger pictures are scaled down |
-| `follow=` | 1 in start.cmd, else 0 | 1: the server ends when the program that started it ends |
-| `block=` | 2048 | tokens read at a time |
-| `pt=`, `dt=` | 18, 12 | threads for reading and for writing |
-| `card=`, `ram=`, `heat=` | on, 0, 94 | with an NVIDIA card or a built-in Radeon: `off` leaves it out; GB of memory for experts (NVIDIA only; 0: what is free); the hottest the processor may get, in °C (0: no limit) |
-
-If the linker fails with error 1104, the folder's path is too long: clone to a shorter one.
 
 ## API
 
