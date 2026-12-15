@@ -142,6 +142,19 @@ systemd timer that has the limit set anew once the laptop has cooled.
 - For pictures, its vision file, `mmproj-Qwen4-35B-A3B-F16.gguf`, in the same folder. Without it the engine reads text only.
 - To build: [Rust](https://rustup.rs) for `aarch64-pc-windows-msvc` and the Visual Studio C++ build tools for ARM64.
 
+## Download a build
+
+[Releases](https://github.com/nikunjsingh93/a16-llm-engine/releases) has zips with the engine built, so nothing has to be
+compiled. Unzip one, put the model's files in that folder (both `.gguf` parts, and the `mmproj` file for pictures), and start it:
+`start.cmd` on Windows, `./start.sh` on Linux. Then open <http://127.0.0.1:8190>.
+
+| Zip | For | Built on |
+|---|---|---|
+| `a16-windows-arm64.zip` | Windows 11 on a Snapdragon X2 (needs SME; not for the X1) | the Snapdragon X2 Elite Extreme above |
+
+Each build is made for the processor it was built on (`target-cpu=native`), so it may not start on a different one: build it
+yourself (below) if it does not.
+
 ## Run it
 
 ```powershell
