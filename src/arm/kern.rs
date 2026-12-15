@@ -244,32 +244,46 @@ unsafe impl Sync for Pk {}
 
 /// Rows r0..r1 (multiples of 32) times the packed vectors; row r of vector v goes to y[v stride + r - r0].
 pub unsafe fn mul(sme: bool, w: Pan, r0: usize, r1: usize, x: Pk, y: *mut f32, stride: usize) { unsafe {
-    mul1(sme, w, r0, r1, x, y, stride, false);
-    if !x.p2.is_null() { mul1(sme, w, r0, r1, Pk { p: x.p2, xs: x.xs2, ..x }, y, stride, true); }
+    let all = segs(w.cols);
+    mul1(sme, w, r0, r1, x, y, stride, false, all);
+    if !x.p2.is_null() { mul1(sme, w, r0, r1, Pk { p: x.p2, xs: x.xs2, ..x }, y, stride, true, all); }
 } }
+/// The same, but NEON takes one segment of columns at a time, so that its strip of the weights stays in the L1 cache
+/// for all the vectors: faster for a thousand vectors (the image transformer), and it adds in another order.
+pub unsafe fn mul_strips(sme: bool, w: Pan, r0: usize, r1: usize, x: Pk, y: *mut f32, stride: usize) { unsafe {
+    let part = if sme { segs(w.cols) } else { 1 };
+    mul1(sme, w, r0, r1, x, y, stride, false, part);
+    if !x.p2.is_null() { mul1(sme, w, r0, r1, Pk { p: x.p2, xs: x.xs2, ..x }, y, stride, true, part); }
+} }
+/// Takes the columns `part` segments at a time.
 #[allow(clippy::too_many_arguments)]
-unsafe fn mul1(sme: bool, w: Pan, r0: usize, r1: usize, x: Pk, y: *mut f32, stride: usize, add: bool) { unsafe {
-    let (pb, sg, g) = (16 * w.cols, segs(w.cols), x.n.div_ceil(16));
-    let mut v = 0;
-    while v < g {
-        let n = x.n - v * 16;
-        let (xp, xs, yo) = (x.p.add(v * pb), x.xs.add(v * 16 * sg), y.add(v * 16 * stride));
-        let st = seg(w.cols) / 4;
-        let (wp, rs) = (|r: usize| w.p.add(r * w.cols) as *const i8, |r: usize| w.rs.add(r * sg));
-        if sme && n > 16 {
-            for r in (r0..r1).step_by(32) { sme_32x32(wp(r), pb, xp, sg, st, rs(r), xs, yo.add(r - r0), stride, 16, (n - 16).min(16), add); }
-            v += 2;
-            continue;
+unsafe fn mul1(sme: bool, w: Pan, r0: usize, r1: usize, x: Pk, y: *mut f32, stride: usize, add: bool, part: usize) { unsafe {
+    let (pb, all, g) = (16 * w.cols, segs(w.cols), x.n.div_ceil(16));
+    let st = seg(w.cols) / 4;
+    for s0 in (0..all).step_by(part) {
+        let (sg, add) = (part.min(all - s0), add || s0 > 0);
+        let wp = |r: usize| w.p.add(r * w.cols + s0 * st * 64) as *const i8;
+        let rs = |r: usize| w.rs.add(r * all + s0 * 16);
+        let mut v = 0;
+        while v < g {
+            let n = x.n - v * 16;
+            let (xp, xs, yo) = (x.p.add(v * pb + s0 * st * 64), x.xs.add(v * 16 * all + s0 * 16), y.add(v * 16 * stride));
+            if sme && n > 16 {
+                for r in (r0..r1).step_by(32) { sme_32x32(wp(r), pb, xp, all, sg, st, rs(r), xs, yo.add(r - r0), stride, 16, (n - 16).min(16), add); }
+                v += 2;
+                continue;
+            }
+            let n = n.min(16);
+            let mut r = r0;
+            while sme && r + 64 <= r1 { sme_64x16(wp(r), pb, xp, all, sg, st, rs(r), xs, yo.add(r - r0), stride, n, add); r += 64; }
+            while sme && r < r1 { sme_32x32(wp(r), pb, xp, all, sg, st, rs(r), xs, yo.add(r - r0), stride, n, 0, add); r += 32; }
+            // (12288 columns: the image transformer's widest matrix)
+            let mut mm = [std::mem::MaybeUninit::<i8>::uninit(); 16 * 12288];
+            let mm = mm.as_mut_ptr() as *mut i8;
+            if r < r1 { pack_mm(xp, sg * st * 4, mm); }
+            while r < r1 { neon_16x16(wp(r), mm, sg, st, rs(r), xs, yo.add(r - r0), stride, n, add); r += 16; }
+            v += 1;
         }
-        let n = n.min(16);
-        let mut r = r0;
-        while sme && r + 64 <= r1 { sme_64x16(wp(r), pb, xp, sg, st, rs(r), xs, yo.add(r - r0), stride, n, add); r += 64; }
-        while sme && r < r1 { sme_32x32(wp(r), pb, xp, sg, st, rs(r), xs, yo.add(r - r0), stride, n, 0, add); r += 32; }
-        let mut mm = [std::mem::MaybeUninit::<i8>::uninit(); 16 * 8192];
-        let mm = mm.as_mut_ptr() as *mut i8;
-        if r < r1 { pack_mm(xp, w.cols, mm); }
-        while r < r1 { neon_16x16(wp(r), mm, sg, st, rs(r), xs, yo.add(r - r0), stride, n, add); r += 16; }
-        v += 1;
     }
 } }
 /// A packed group of 16 vectors for SMMLA: for each half of them, 8 columns of a pair of vectors a register.
@@ -326,7 +340,7 @@ macro_rules! sme { ($($t:tt)*) => { asm!(".arch_extension sme", "smstart", "ptru
 // A segment is 64 steps; its sums are then read out of ZA, scaled and added to y (p1 is empty for the first segment, so
 // that y's old content reads as zero).
 #[allow(clippy::too_many_arguments)]
-unsafe fn sme_32x32(w: *const i8, pb: usize, x: *const i8, sg: usize, steps: usize, rs: *const f32, xs: *const f32, y: *mut f32, stride: usize, na: usize, nb: usize, add: bool) { unsafe {
+unsafe fn sme_32x32(w: *const i8, pb: usize, x: *const i8, all: usize, sg: usize, steps: usize, rs: *const f32, xs: *const f32, y: *mut f32, stride: usize, na: usize, nb: usize, add: bool) { unsafe {
     sme!("whilelt p1.b, xzr, {ad}", "1:", "zero {{za}}", "mov {k}, {sp}",
         "2:", "ld1b z0.b, p0/z, [{w0}]", "ld1b z1.b, p0/z, [{w1}]", "ld1b z2.b, p0/z, [{x0}]", "ld1b z3.b, p0/z, [{x1}]",
         "smopa za0.s, p0/m, p0/m, z0.b, z2.b", "smopa za1.s, p0/m, p0/m, z0.b, z3.b",
@@ -349,13 +363,13 @@ unsafe fn sme_32x32(w: *const i8, pb: usize, x: *const i8, sg: usize, steps: usi
         "ptrue p1.b", "add {sa}, {sa}, #64", "add {sb}, {sb}, #64", "subs {sg}, {sg}, #1", "b.ne 1b",
         "smstop",
         w0 = inout(reg) w => _, w1 = inout(reg) w.add(pb) => _, x0 = inout(reg) x => _,
-        x1 = inout(reg) if nb > 0 { x.add(pb) } else { x } => _, k = out(reg) _, sp = in(reg) steps, r0 = inout(reg) rs => _, r1 = inout(reg) rs.add(16 * sg) => _,
-        sa = inout(reg) xs => _, sb = inout(reg) if nb > 0 { xs.add(16 * sg) } else { xs } => _, sg = inout(reg) sg => _,
+        x1 = inout(reg) if nb > 0 { x.add(pb) } else { x } => _, k = out(reg) _, sp = in(reg) steps, r0 = inout(reg) rs => _, r1 = inout(reg) rs.add(16 * all) => _,
+        sa = inout(reg) xs => _, sb = inout(reg) if nb > 0 { xs.add(16 * all) } else { xs } => _, sg = inout(reg) sg => _,
         ya = in(reg) y, yb = in(reg) y.wrapping_add(16 * stride), ta = out(reg) _, tb = out(reg) _, ua = out(reg) _, ub = out(reg) _,
         st = in(reg) stride * 4, na = in(reg) na, nb = in(reg) nb, ad = in(reg) if add { 64usize } else { 0 });
 } }
 #[allow(clippy::too_many_arguments)]
-unsafe fn sme_64x16(w: *const i8, pb: usize, x: *const i8, sg: usize, steps: usize, rs: *const f32, xs: *const f32, y: *mut f32, stride: usize, n: usize, add: bool) { unsafe {
+unsafe fn sme_64x16(w: *const i8, pb: usize, x: *const i8, all: usize, sg: usize, steps: usize, rs: *const f32, xs: *const f32, y: *mut f32, stride: usize, n: usize, add: bool) { unsafe {
     sme!("whilelt p1.b, xzr, {ad}", "1:", "zero {{za}}", "mov {k}, {sp}",
         "2:", "ld1b z0.b, p0/z, [{w0}]", "ld1b z1.b, p0/z, [{w1}]", "ld1b z2.b, p0/z, [{w2}]", "ld1b z3.b, p0/z, [{w3}]", "ld1b z5.b, p0/z, [{x0}]",
         "smopa za0.s, p0/m, p0/m, z0.b, z5.b", "smopa za1.s, p0/m, p0/m, z1.b, z5.b",
@@ -374,7 +388,7 @@ unsafe fn sme_64x16(w: *const i8, pb: usize, x: *const i8, sg: usize, steps: usi
         "add {ta}, {ta}, {st}", "add {ua}, {ua}, #4", "add x12, x12, #1", "cmp x12, {n}", "b.lt 3b",
         "ptrue p1.b", "add {xs}, {xs}, #64", "subs {sg}, {sg}, #1", "b.ne 1b", "smstop",
         w0 = inout(reg) w => _, w1 = inout(reg) w.add(pb) => _, w2 = inout(reg) w.add(2 * pb) => _, w3 = inout(reg) w.add(3 * pb) => _,
-        x0 = inout(reg) x => _, k = out(reg) _, sp = in(reg) steps, r0 = inout(reg) rs => _, rb = in(reg) sg * 64, xs = inout(reg) xs => _, sg = inout(reg) sg => _,
+        x0 = inout(reg) x => _, k = out(reg) _, sp = in(reg) steps, r0 = inout(reg) rs => _, rb = in(reg) all * 64, xs = inout(reg) xs => _, sg = inout(reg) sg => _,
         y = in(reg) y, ta = out(reg) _, ua = out(reg) _, st = in(reg) stride * 4, n = in(reg) n, ad = in(reg) if add { 64usize } else { 0 });
 } }
 

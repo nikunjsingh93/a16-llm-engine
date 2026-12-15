@@ -124,6 +124,11 @@ pub unsafe fn softmax(s: *mut f32, n: usize, scale: f32, inv: *mut f32, w: *mut 
             let i = sum.map(|s| vdivq_f32(vdupq_n_f32(1.0), s));
             vst1q_f32(inv.add(c), i[0]);
             vst1q_f32(inv.add(c + 4), i[1]);
+            if n % 2 == 1 {
+                // the pair of the last token is empty (the image transformer reads it)
+                vst1q_f32(at(n), vdupq_n_f32(0.0));
+                vst1q_f32(at(n).add(4), vdupq_n_f32(0.0));
+            }
             for k in (0..n).step_by(2) {
                 put2(at(k), at(k + 1), w, k, c);
             }

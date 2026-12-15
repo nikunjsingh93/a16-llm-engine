@@ -14,7 +14,7 @@ use std::path::Path;
 
 #[cfg(target_arch = "aarch64")]
 #[path = "arm/vision.rs"]
-mod arch;
+pub mod arch;
 #[cfg(target_arch = "x86_64")]
 #[path = "x86/vision.rs"]
 mod arch;

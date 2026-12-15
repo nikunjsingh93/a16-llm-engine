@@ -196,6 +196,24 @@ format the browser reads.
 
 It answers this computer only (the Linux launcher can let others in, with a key), one reply at a time (others wait).
 
+## Pictures with Ideogram 4.6 dev
+
+On the Zenbook, a16 also runs the image transformer of Ideogram 4.6 dev (Q4_K_M GGUF), the slow part
+of making a picture. [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp)'s `sd-cli` still reads the prompt (about 3 s)
+and decodes the picture (about 8 s); `scripts/ideogram-draw.py` joins the three:
+
+    python scripts/ideogram-draw.py <folder with engine/sd-cli.exe, weights/ and loras/> "a prompt" out.png [--steps 12] [--seed 42] [--fast]
+
+At 512 x 512, one 66-token prompt:
+
+| | a step | 12 steps | whole picture |
+|---|---|---|---|
+| `sd-cli` on the Adreno (OpenCL) | 7.5 s | 89 s | 105 to 112 s |
+| `a16 ideogram` | 2.3 to 2.7 s | 29 to 38 s | 42 s |
+| `a16 ideogram` with the 2-step add-on (`--fast`) | 2.8 s | 2 steps: 5.6 s | 19 s |
+
+The pictures look like `sd-cli`'s. The add-on is less sure of lettering. Larger sizes have not been run yet.
+
 ## Tests
 
 In Git Bash. The scripts find the model as `start.cmd` does.
@@ -210,12 +228,13 @@ In Git Bash. The scripts find the model as `start.cmd` does.
 | `python scripts/agent.py` | the running server as an agent's app uses it: streamed calls, progress, kept chats, cancelling |
 | `python scripts/longchat.py` | the running server: recall in 16,000 tokens, kept state, a client that leaves |
 | `python scripts/pictures.py` | the running server: questions about pictures it makes (needs Pillow) |
+| `python scripts/ideogram-check.py` | Ideogram's transformer against a numpy version (needs numpy), with `a16 ideogram run ... dump=` |
 | `python scripts/vision-check.py` | the vision tower against a numpy version (needs numpy and Pillow) |
 | `bash scripts/compare.sh` | this engine, ToRc and llama.cpp in turn: over an hour, or a quarter of one with `QUICK=1` |
 
 ## Limits
 
-- One model, three kinds of machine. No video or sound, no batching of several users.
+- One language model, three kinds of machine, and one image model on the Zenbook. No video or sound, no batching of several users.
 - It is new: one serious bug was found and fixed on its first day (see the findings), and there may be more.
 - Not tested: battery power. Interlaced PNGs and CMYK JPEGs are refused by the API, and a photo's rotation mark is ignored there
   (the chat page handles both).

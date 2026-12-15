@@ -22,12 +22,15 @@ Before making changes:
 ## Rules of this project
 
 - The target is one model on three kinds of machine: the Zenbook A16, (asked for on 2026-12-13) a Ryzen 5 6600H server on Linux, and (2026-12-14)
-  Linux laptops with a 4 GB NVIDIA card. (The server's built-in Radeon helps reading.) Don't add support for others unless asked. A change for one must leave the others' results the same, bit for bit.
+  Linux laptops with a 4 GB NVIDIA card. (The server's built-in Radeon helps reading.) Since 2026-12-14 also one image model, on the
+  Zenbook only: Ideogram 4.6 dev's transformer (`a16 ideogram`, `src/ideogram.rs`). Don't add support for others unless asked. A change for one must leave the others' results the same, bit for bit.
 - No dependencies: the crate uses only Rust's standard library and the system's own functions (Windows', or Linux's C library;
   NVIDIA's driver library or Vulkan is opened at run time if it is there).
 - After any change to the forward pass, the kernels, the threads or drafting, run `bash scripts/accuracy.sh`. Its 1, 3 and 4
   tokens a pass must give the same bits, and replies must be the same with and without drafts. Compare its KL with the numbers
   in `.ai/PROJECT.md`; differences of 0.01 to 0.02 are noise.
+- After a change to the shared kernels, check `a16 ideogram` too: the same bits as before on the reference in `.ai/PROJECT.md`, or
+  its accuracy against `scripts/ideogram-check.py`.
 - Before trusting a new reference from `tools/exact`, check that it repeats a known one bit for bit.
 - For a claim about speed, measure before and after in turn, on AC power, with nothing else heavy running.
 - After a change to `src/gpu/kernels.cu`, run `bash scripts/ptx.sh` on a machine with `nvcc` and keep the new `kernels.ptx` with it.

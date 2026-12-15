@@ -19,6 +19,16 @@ service `a16`, in place of a llama.cpp launcher (`models-launcher`, disabled), w
 
 ## Recently Completed
 
+- Ideogram 4.6 dev's image transformer is a command of a16 now (`a16 ideogram run`, `src/ideogram.rs`, `src/npy.rs`, `scripts/ideogram-*.py`),
+  moved in from a separate project so that both use the same kernels, threads and GGUF reader. Shared code changed: `mul1` takes the
+  columns `part` segments at a time (`mul` passes all of them, `mul_strips` one for NEON), its NEON buffer is 12288 columns wide, the SME
+  kernels take the scales' stride apart from the segments' count, `vision::arch` is public, and `softmax` zeroes the empty pair after an
+  odd token count. Checked: `a16 ideogram` gives the same bits as the separate program (3 steps, and 2 with the add-on); a16's tower
+  (color.jpg, gray.jpg) and the 600 rows of `p600` logits are the same bits as before; `cargo test --release` (8) and `a16 pool` pass;
+  `accuracy.sh`: KL 0.0956 and 0.0859, top-1 522 and 530, the same bits for 1, 3 and 4 a pass, one hash for all draft settings (as recorded).
+  Image Studio (outside the repository) calls `a16.exe ideogram run` up to 512 px. Not tested: Ideogram above 512 x 512.
+  Next: Ideogram at 1024 (asked to stay at 512 so far), and why the products reach 4.8 TMAC/s here against a16's 7.2.
+
 - Every SME block (`sme!` in `src/arm/kern.rs` and `tools/exact`, `tile` in `src/arm/vision.rs`, `tools/probe`) now names p2 to p15 as
   clobbered too: smstart and smstop clear them. Found in the image engine, where a loop after `tile` wrote zeros. Here it was latent only:
   in the build before the fix, none of the functions holding an SME block (`main`, `vision::attend`, `vision::product`, `kern::arch::mul1`,

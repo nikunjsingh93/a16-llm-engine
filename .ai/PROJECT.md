@@ -7,7 +7,7 @@ Lasting knowledge. What is going on right now is in [HANDOFF.md](HANDOFF.md).
 An inference engine for Qwen4-35B-A3B (Q4 GGUF) on an ASUS Zenbook A16, written from scratch to be as fast as possible there.
 It has a local server with a chat page and an OpenAI-style API. Since 2026-12-13 it also runs on an x86-64 Linux server (Ryzen 5 6600H, AVX2),
 and since 2026-12-14 on Linux laptops with a 4 GB NVIDIA card (ThinkPad P1, 16 GB). On the server the processor's built-in graphics (Radeon, through
-Vulkan) helps reading.
+Vulkan) helps reading. Since 2026-12-14 it also runs the image transformer of Ideogram 4.6 dev on the Zenbook (`a16 ideogram`, below).
 
 ## Technology Stack
 
@@ -29,6 +29,8 @@ Vulkan) helps reading.
 | `src/delta.rs`, `attn.rs` | DeltaNet in blocks of 16 tokens; attention kernels |
 | `src/kern.rs` | weight layouts, matrix kernels (SME, SMMLA, SDOT), rounding to int8 |
 | `src/vision.rs`, `image.rs` | the vision tower; JPEG and PNG decoding, resizing, base64 |
+| `src/ideogram.rs`, `npy.rs` | Ideogram 4.6 dev's image transformer (`a16 ideogram run`, `cmp`); .npy files and the add-on's safetensors |
+| `scripts/ideogram-draw.py`, `ideogram-check.py` | a picture from a prompt (with stable-diffusion.cpp's `sd-cli`); the transformer in plain numpy |
 | `src/load.rs`, `gguf.rs` | weights into this engine's layout; the GGUF reader |
 | `src/pool.rs`, `sys.rs`, `linux.rs` | pinned threads and barriers; Windows calls; the same for Linux |
 | `src/arm`, `src/x86` | the kernels of `kern`, `attn`, `delta` and `vision` for each processor, under the same names |
@@ -47,6 +49,19 @@ Vulkan) helps reading.
 **Model** (GGUF architecture `qwen4exp`): 40 layers and a draft block (`blk.40`), width 2048, four residual streams mixed
 before each block (hyper-connections), vocabulary 248,320. Every fourth layer is sparse attention, the rest Gated DeltaNet. Each
 layer has 256 experts, 8 used a token, and a shared one. An n-gram table lookup joins at layer 1.
+
+**Ideogram 4.6 dev** (asked for on 2026-12-14; ARM only). Only the denoising steps run here: `sd-cli` (stable-diffusion.cpp, DGL scripts)
+encodes the prompt with Qwen3-VL 8B and makes the noise and the sigmas (logit-normal), then decodes with the VAE; `scripts/ideogram-draw.py`
+joins the three. One stream of 34 equal blocks, width 4608, 18 heads of 256, MLP 12288 (SwiGLU), adaLN (scale and tanh gate, no shift);
+a token is 16 x 16 pixels, the prompt's tokens first. Rope not interleaved, theta 5e6, axes t/h/w for the first 60 frequencies. Weights
+Q4_K and Q8_0 go to int8 (`W8`); the 2-step add-on (LoRA, rank 32 on q, k, v and o) is added in f32 first. Products: `kern::mul_strips`
+(NEON a 512-column strip at a time, to keep the weights in L1; a16's own `mul` keeps its order of additions). Attention: f16 on the SME
+units with the vision tower's `tile`, `pack`, `put2` and `softmax`. `exact=1` does the products in f32 (attention stays f16).
+
+Ideogram reference (512 x 512, 66 prompt tokens, seed 42; files in no commit): one step agrees with stable-diffusion.cpp at cosine 0.9996
+(its own GPU and CPU runs: 0.9998). After 12 steps, relative difference from `exact=1`: int8 0.34, two planes 0.28, stable-diffusion.cpp
+0.22; the pictures look alike. Speed: 2.3 to 2.7 s a step (sd-cli on the Adreno: 7.5 s); SME alone 3.3 TMAC/s, NEON 3.6, together 4.2,
+about 4.8 with strips. Smaller token blocks were slower. Not run above 512.
 
 **Tensor types the loader takes**: experts Q4_K, Q5_K, Q6_K or Q8_0; the n-gram table Q5_0, 128 wide; the dense matrices are
 turned into int8 (Q8_0 in the tested file). Other types stop with a panic.

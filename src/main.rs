@@ -9,10 +9,14 @@ mod gpu;
 #[cfg(gpu)]
 mod radeon;
 mod image;
+#[cfg(target_arch = "aarch64")]
+mod ideogram;
 mod json;
 mod kern;
 mod load;
 mod model;
+#[cfg(target_arch = "aarch64")]
+mod npy;
 mod pool;
 mod run;
 mod serve;
@@ -220,6 +224,10 @@ fn gate() {
     })
 }
 fn main() {
+    #[cfg(target_arch = "aarch64")]
+    if std::env::args().nth(1).as_deref() == Some("ideogram") {
+        return ideogram::cli();
+    }
     if std::env::args().nth(1).as_deref() == Some("kern") {
         return kbench();
     }
