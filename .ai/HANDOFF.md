@@ -24,8 +24,9 @@ service `a16`, in place of a llama.cpp launcher (`models-launcher`, disabled), w
   glibc 2.39), stripped, with `start.sh`, both Linux settings files and `scripts/common.sh`. Checked with each machine's service
   stopped and started again: the server ran `accuracy.sh` with the recorded figures (KL 0.0894 / 0.0888, the same bits, one hash,
   19.1 tok/s), the ThinkPad wrote 22.3 tok/s and reused its `.experts` file. The start scripts now use an `a16` beside them when
-  there is no `target/release` build. Neither machine's service runs main yet: both run their older builds (the server's from
-  2026-12-14 16:15, without Ideogram; the ThinkPad has no Rust). Updating them is the owner's call; run `accuracy.sh` there first.
+  there is no `target/release` build. Both services now run the zip's `a16` (put at `target/release/a16`, the old one kept beside
+  it as `a16.prev`; the rest of each folder is the older copy). The ThinkPad's `accuracy.sh` with it first: KL 0.0886 / 0.0822,
+  top-1 519 / 515, the same bits, one hash for drafts 0, 1 and 3 (as recorded); its `target/check` now has the reference files.
   To make the next Linux zip: clone main on the server into a new folder, build with that flag, `strip`, zip the same files.
 
 - 2026-12-15, evening: Local Image Studio (its own repository) now ships `a16.exe` inside its app and release; the Ideogram model
@@ -232,7 +233,7 @@ Earlier in the same session, with the same engine code:
 ## Next Steps
 
 - The NVIDIA version: try the second laptop (same card, 32 GB): build, `./start.sh`, `accuracy.sh`, then speed and heat. Nothing should need a change.
-  On the P1 the owner made the lower clock permanent. It runs the build from before the server's Radeon: when it is updated, run `accuracy.sh` there first.
+  On the P1 the owner made the lower clock permanent. It runs the v0.1.0 zip's build (checked with `accuracy.sh`, 2026-12-15).
 0. On the server: a chat that fills 64k (53k left 2.4 GB free), and, only if the owner wants it, a higher `ttm.pages_limit` (FINDINGS, ideas).
 1. Other quantizations only if the owner wants them. Unsloth's UD-Q4_K_M (the original weights, 35.2 GB, 4.99 bits a weight against
    5.47 here) needs IQ4_NL for the n-gram table, IQ4_XS experts, and Q5_K and BF16 dense tensors.
