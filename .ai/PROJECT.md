@@ -170,6 +170,9 @@ draft settings.
 ## Known Issues and Pitfalls
 
 Fixed, not to be repeated:
+- *SME blocks must name p0 to p15 as clobbered*: smstart and smstop clear every predicate register, and the compiler keeps SVE masks
+  in p2 to p15 in auto-vectorised loops. In the image engine, which copied these kernels, a loop after `tile` lost its mask and wrote
+  zeros. Here only p0 and p1 were named until 2026-12-14; no function with an SME block used p2 to p15, so no result was ever wrong.
 - *Long chats, small passes*: work was split by the last token's number of positions, but past 2,048 tokens an earlier token of
   the pass can have more. Its newest positions were skipped. Use the largest (`parts` in `model.rs`, `attn`).
 - *Waiting for the SSD in the writing loop*: n-gram rows are now requested on a helper thread.

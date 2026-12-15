@@ -2,7 +2,9 @@ use std::arch::{asm,aarch64::*}; use std::time::Instant; use std::sync::{Barrier
 #[link(name="kernel32")] unsafe extern "system" { fn SetThreadAffinityMask(h:isize,m:usize)->usize; fn GetCurrentThread()->isize;
  fn VirtualAlloc(a:*mut u8,n:usize,t:u32,p:u32)->*mut u8; }
 fn pin(c:usize){unsafe{SetThreadAffinityMask(GetCurrentThread(),1<<c);}}
-macro_rules! clob{($($t:tt)*)=>{asm!($($t)*,out("v0") _,out("v1") _,out("v2") _,out("v3") _,out("v4") _,out("v5") _,out("v6") _,out("v7") _,out("v8") _,out("v9") _,out("v10") _,out("v11") _,out("v12") _,out("v13") _,out("v14") _,out("v15") _,out("v16") _,out("v17") _,out("v18") _,out("v19") _,out("v20") _,out("v21") _,out("v22") _,out("v23") _,out("v24") _,out("v25") _,out("v26") _,out("v27") _,out("v28") _,out("v29") _,out("v30") _,out("v31") _,out("p0") _,out("p1") _)}}
+macro_rules! clob{($($t:tt)*)=>{asm!($($t)*,out("v0") _,out("v1") _,out("v2") _,out("v3") _,out("v4") _,out("v5") _,out("v6") _,out("v7") _,out("v8") _,out("v9") _,out("v10") _,out("v11") _,out("v12") _,out("v13") _,out("v14") _,out("v15") _,out("v16") _,out("v17") _,out("v18") _,out("v19") _,out("v20") _,out("v21") _,out("v22") _,out("v23") _,out("v24") _,out("v25") _,out("v26") _,out("v27") _,out("v28") _,out("v29") _,out("v30") _,out("v31") _,out("p0") _,out("p1") _,
+ // smstart and smstop clear every predicate register, so p2 to p15 are lost too
+ out("p2") _,out("p3") _,out("p4") _,out("p5") _,out("p6") _,out("p7") _,out("p8") _,out("p9") _,out("p10") _,out("p11") _,out("p12") _,out("p13") _,out("p14") _,out("p15") _)}}
 // 4 tiles smopa, loading fresh data: a (2 vecs) x b (2 vecs) per step
 unsafe fn sme(a:*const u8,b:*const u8,k:usize,reps:usize){unsafe{clob!(".arch_extension sme","smstart","ptrue p0.b","2:","mov {x},{a}","mov {y},{b}","mov {i},{k}","zero {{za}}","3:",
  "ld1b z0.b,p0/z,[{x}]","ld1b z1.b,p0/z,[{x},#1,mul vl]","ld1b z2.b,p0/z,[{y}]","ld1b z3.b,p0/z,[{y},#1,mul vl]",

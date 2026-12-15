@@ -19,6 +19,14 @@ service `a16`, in place of a llama.cpp launcher (`models-launcher`, disabled), w
 
 ## Recently Completed
 
+- Every SME block (`sme!` in `src/arm/kern.rs` and `tools/exact`, `tile` in `src/arm/vision.rs`, `tools/probe`) now names p2 to p15 as
+  clobbered too: smstart and smstop clear them. Found in the image engine, where a loop after `tile` wrote zeros. Here it was latent only:
+  in the build before the fix, none of the functions holding an SME block (`main`, `vision::attend`, `vision::product`, `kern::arch::mul1`,
+  exact's `kern::mul`) used p2 to p15 (checked in the emitted assembly). After the fix, on the Zenbook: the tower's rows (70 and 1024
+  tokens) and the 600 rows of logits of `p600` are the same bits as before, KL 0.096; the same 300 tokens written; reading about 630 and
+  writing 48 tokens a second in both builds, the tower 1.9 to 2.1 s for 1024 tokens in both; `cargo test --release` (8) and `a16 pool` pass.
+  `tools/exact` rebuilt: it makes the short reference again bit for bit. `tools/probe` builds (not run). The x86 and NVIDIA builds don't compile this code; not run there.
+
 - The server's built-in Radeon helps reading (`src/radeon`, in `main`): 148 tokens a second instead of 85, the same bits. Installed there on 2026-12-14 with
   `block = 512`; the former program, settings and sources are in `~/a16-backup` on it. Checked: `cargo test` (12), `api.py`, `agent.py`, `longchat.py`, a 53k chat
   (2.4 GB free at the least), a picture, a request with the key. The Zenbook gives its old bits. Not tested: the ThinkPad with this code; hours of use.
