@@ -61,7 +61,11 @@ units with the vision tower's `tile`, `pack`, `put2` and `softmax`. `exact=1` do
 Ideogram reference (512 x 512, 66 prompt tokens, seed 42; files in no commit): one step agrees with stable-diffusion.cpp at cosine 0.9996
 (its own GPU and CPU runs: 0.9998). After 12 steps, relative difference from `exact=1`: int8 0.34, two planes 0.28, stable-diffusion.cpp
 0.22; the pictures look alike. Speed: 2.3 to 2.7 s a step (sd-cli on the Adreno: 7.5 s); SME alone 3.3 TMAC/s, NEON 3.6, together 4.2,
-about 4.8 with strips. Smaller token blocks were slower. Not run above 512.
+about 4.8 with strips. Smaller token blocks were slower.
+
+At 1024 x 1024 (4162 tokens): 10.2 s a step (attention 2.6 of it), one step agrees with sd-cli at cosine 0.9997; 2 steps with
+the add-on 22 s. sd-cli on the Adreno takes 94 s a step there. Decoding (sd-cli, GPU) takes about 70 s whole; tiled, 48 s but with
+shifted colours, so whole. sd-cli on the CPU: 239 s. Not run at 2048.
 
 **Tensor types the loader takes**: experts Q4_K, Q5_K, Q6_K or Q8_0; the n-gram table Q5_0, 128 wide; the dense matrices are
 turned into int8 (Q8_0 in the tested file). Other types stop with a panic.

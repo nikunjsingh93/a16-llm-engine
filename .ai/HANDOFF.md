@@ -26,8 +26,11 @@ service `a16`, in place of a llama.cpp launcher (`models-launcher`, disabled), w
   odd token count. Checked: `a16 ideogram` gives the same bits as the separate program (3 steps, and 2 with the add-on); a16's tower
   (color.jpg, gray.jpg) and the 600 rows of `p600` logits are the same bits as before; `cargo test --release` (8) and `a16 pool` pass;
   `accuracy.sh`: KL 0.0956 and 0.0859, top-1 522 and 530, the same bits for 1, 3 and 4 a pass, one hash for all draft settings (as recorded).
-  Image Studio (outside the repository) calls `a16.exe ideogram run` up to 512 px. Not tested: Ideogram above 512 x 512.
-  Next: Ideogram at 1024 (asked to stay at 512 so far), and why the products reach 4.8 TMAC/s here against a16's 7.2.
+  Image Studio (outside the repository) calls `a16.exe ideogram run` up to 1024 px, with a Fast option (the add-on, 2 steps) and
+  8 steps by default; the owner wants a picture within about 3 minutes. Measured there at 1024: Fast 1 min 41 s, 12 steps 3 min 34 s
+  (8 steps estimated at 2.7 min, not run). At 1024: one step agrees with sd-cli at cosine 0.9997. Not run: 2048.
+  Next: decoding is 70 s of a 1024 picture (a faster decoder that keeps the colours would help most), and why the products reach
+  4.8 TMAC/s here against a16's 7.2.
 
 - Every SME block (`sme!` in `src/arm/kern.rs` and `tools/exact`, `tile` in `src/arm/vision.rs`, `tools/probe`) now names p2 to p15 as
   clobbered too: smstart and smstop clear them. Found in the image engine, where a loop after `tile` wrote zeros. Here it was latent only:

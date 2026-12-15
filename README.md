@@ -204,15 +204,19 @@ and decodes the picture (about 8 s); `scripts/ideogram-draw.py` joins the three:
 
     python scripts/ideogram-draw.py <folder with engine/sd-cli.exe, weights/ and loras/> "a prompt" out.png [--steps 12] [--seed 42] [--fast]
 
-At 512 x 512, one 66-token prompt:
+One 66-token prompt, square pictures:
 
-| | a step | 12 steps | whole picture |
-|---|---|---|---|
-| `sd-cli` on the Adreno (OpenCL) | 7.5 s | 89 s | 105 to 112 s |
-| `a16 ideogram` | 2.3 to 2.7 s | 29 to 38 s | 42 s |
-| `a16 ideogram` with the 2-step add-on (`--fast`) | 2.8 s | 2 steps: 5.6 s | 19 s |
+| | a step | whole picture |
+|---|---|---|
+| 512 x 512, `sd-cli` on the Adreno (OpenCL) | 7.5 s | 105 to 112 s (12 steps) |
+| 512 x 512, `a16 ideogram` | 2.3 to 2.7 s | 42 s (12 steps) |
+| 512 x 512, `a16 ideogram` with the 2-step add-on (`--fast`) | 2.8 s | 19 s |
+| 1024 x 1024, `sd-cli` on the Adreno | 94 s | about 20 min (12 steps, not finished) |
+| 1024 x 1024, `a16 ideogram` | 10.2 s | 3 min 34 s (12 steps) |
+| 1024 x 1024, `a16 ideogram --fast` | 11 s | 1 min 41 s |
 
-The pictures look like `sd-cli`'s. The add-on is less sure of lettering. Larger sizes have not been run yet.
+At 1024, decoding the picture on the GPU takes about 70 s of that. Decoding in tiles took 48 s but changed the colours.
+The pictures look like `sd-cli`'s. The add-on is less sure of lettering at 512; at 1024 its lettering was good. 2048 has not been run.
 
 ## Tests
 
