@@ -19,6 +19,15 @@ service `a16`, in place of a llama.cpp launcher (`models-launcher`, disabled), w
 
 ## Recently Completed
 
+- 2026-12-15: release v0.1.0 with two zips. `a16-windows-arm64.zip` (the X2 build, `start.cmd`, `settings.txt`); tested unzipped
+  with the model here. `a16-linux-x64.zip`, built on the server from main with `-Ctarget-cpu=x86-64-v3` (no AVX-512 in it; needs
+  glibc 2.39), stripped, with `start.sh`, both Linux settings files and `scripts/common.sh`. Checked with each machine's service
+  stopped and started again: the server ran `accuracy.sh` with the recorded figures (KL 0.0894 / 0.0888, the same bits, one hash,
+  19.1 tok/s), the ThinkPad wrote 22.3 tok/s and reused its `.experts` file. The start scripts now use an `a16` beside them when
+  there is no `target/release` build. Neither machine's service runs main yet: both run their older builds (the server's from
+  2026-12-14 16:15, without Ideogram; the ThinkPad has no Rust). Updating them is the owner's call; run `accuracy.sh` there first.
+  To make the next Linux zip: clone main on the server into a new folder, build with that flag, `strip`, zip the same files.
+
 - 2026-12-15, evening: Local Image Studio (its own repository) now ships `a16.exe` inside its app and release; the Ideogram model
   folder on the owner's laptop no longer has `engine/`. Nothing changed in a16.
 
