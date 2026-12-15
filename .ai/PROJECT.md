@@ -76,6 +76,14 @@ Ideogram reference (512 x 512, 66 prompt tokens, seed 42; files in no commit): o
 0.22; the pictures look alike. Speed: 2.3 to 2.7 s a step (sd-cli on the Adreno: 7.5 s); SME alone 3.3 TMAC/s, NEON 3.6, together 4.2,
 about 4.8 with strips. Smaller token blocks were slower.
 
+2026-12-15: `mul_strips` gives SME's 32 x 32 blocks to `sme_32x32_raw`: streaming mode only multiplies and stores each segment's
+int32 sums, and NEON converts, scales and adds them afterwards, the same operations in the same order (the same bytes: one step and
+the add-on's 2 steps at 1024, an 8-step edit at 512; `accuracy.sh` as recorded). The readout's plain vector instructions are slow in
+streaming mode. SME alone (3 threads, 512): 2.9 to 3.6 TMAC/s; all threads: the products about 9 % faster at 1024, a step 9.6 s.
+Tried, no gain: unrolling the SME loop by two; work items of 64 or 128 rows (`ROWS`). Attention (2.6 s at 1024) is 5.4 TMAC of f16
+a step, about 2 T/s on the SME units, near their limit; all 18 threads help (0.19 s at 512, against 0.42 s with the 3 SME threads).
+The NEON products would need the weights in a second layout (about 9 GB more) to drop their zips: not done.
+
 At 1024 x 1024 (4162 tokens): 10.2 s a step (attention 2.6 of it), one step agrees with sd-cli at cosine 0.9997; 2 steps with
 the add-on 22 s. sd-cli on the Adreno takes 94 s a step there. Decoding (sd-cli, GPU) takes about 70 s whole, 19 s with
 `conv_direct_mode = "on"` (pixels within 1 in 255, PSNR 69); tiled, 48 s but with shifted colours. Flash attention in the VAE: 71 s. sd-cli on the CPU: 239 s. Not run at 2048.

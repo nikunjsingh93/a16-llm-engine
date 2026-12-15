@@ -249,15 +249,21 @@ pub unsafe fn mul(sme: bool, w: Pan, r0: usize, r1: usize, x: Pk, y: *mut f32, s
     if !x.p2.is_null() { mul1(sme, w, r0, r1, Pk { p: x.p2, xs: x.xs2, ..x }, y, stride, true, all); }
 } }
 /// The same, but NEON takes one segment of columns at a time, so that its strip of the weights stays in the L1 cache
-/// for all the vectors: faster for a thousand vectors (the image transformer), and it adds in another order.
+/// for all the vectors: faster for a thousand vectors (the image transformer), and it adds in another order. SME blocks
+/// of 32 x 32 leave the scaling to NEON (`sme_32x32_raw`, the same bits): the matrix products about 9 % faster at 1024 px.
 pub unsafe fn mul_strips(sme: bool, w: Pan, r0: usize, r1: usize, x: Pk, y: *mut f32, stride: usize) { unsafe {
     let part = if sme { segs(w.cols) } else { 1 };
-    mul1(sme, w, r0, r1, x, y, stride, false, part);
-    if !x.p2.is_null() { mul1(sme, w, r0, r1, Pk { p: x.p2, xs: x.xs2, ..x }, y, stride, true, part); }
+    mul2(sme, w, r0, r1, x, y, stride, false, part, true);
+    if !x.p2.is_null() { mul2(sme, w, r0, r1, Pk { p: x.p2, xs: x.xs2, ..x }, y, stride, true, part, true); }
 } }
 /// Takes the columns `part` segments at a time.
 #[allow(clippy::too_many_arguments)]
 unsafe fn mul1(sme: bool, w: Pan, r0: usize, r1: usize, x: Pk, y: *mut f32, stride: usize, add: bool, part: usize) { unsafe {
+    mul2(sme, w, r0, r1, x, y, stride, add, part, false)
+} }
+/// `raw`: 32 x 32 blocks on SME keep their sums as they are, and NEON scales and adds them after (`sme_32x32_raw`).
+#[allow(clippy::too_many_arguments)]
+unsafe fn mul2(sme: bool, w: Pan, r0: usize, r1: usize, x: Pk, y: *mut f32, stride: usize, add: bool, part: usize, raw: bool) { unsafe {
     let (pb, all, g) = (16 * w.cols, segs(w.cols), x.n.div_ceil(16));
     let st = seg(w.cols) / 4;
     for s0 in (0..all).step_by(part) {
@@ -269,7 +275,10 @@ unsafe fn mul1(sme: bool, w: Pan, r0: usize, r1: usize, x: Pk, y: *mut f32, stri
             let n = x.n - v * 16;
             let (xp, xs, yo) = (x.p.add(v * pb + s0 * st * 64), x.xs.add(v * 16 * all + s0 * 16), y.add(v * 16 * stride));
             if sme && n > 16 {
-                for r in (r0..r1).step_by(32) { sme_32x32(wp(r), pb, xp, all, sg, st, rs(r), xs, yo.add(r - r0), stride, 16, (n - 16).min(16), add); }
+                for r in (r0..r1).step_by(32) {
+                    if raw { sme_32x32_raw(wp(r), pb, xp, all, sg, st, rs(r), xs, yo.add(r - r0), stride, 16, (n - 16).min(16), add); }
+                    else { sme_32x32(wp(r), pb, xp, all, sg, st, rs(r), xs, yo.add(r - r0), stride, 16, (n - 16).min(16), add); }
+                }
                 v += 2;
                 continue;
             }
@@ -367,6 +376,50 @@ unsafe fn sme_32x32(w: *const i8, pb: usize, x: *const i8, all: usize, sg: usize
         sa = inout(reg) xs => _, sb = inout(reg) if nb > 0 { xs.add(16 * all) } else { xs } => _, sg = inout(reg) sg => _,
         ya = in(reg) y, yb = in(reg) y.wrapping_add(16 * stride), ta = out(reg) _, tb = out(reg) _, ua = out(reg) _, ub = out(reg) _,
         st = in(reg) stride * 4, na = in(reg) na, nb = in(reg) nb, ad = in(reg) if add { 64usize } else { 0 });
+} }
+/// What `sme_32x32` does, with the same operations in the same order, so the same bits: but the streaming mode only multiplies
+/// and stores each segment's sums ([segment][4 tiles][16 vectors][16 rows], int32), and NEON then converts, scales and adds
+/// them. In streaming mode the plain vector instructions of the readout are slow.
+#[allow(clippy::too_many_arguments)]
+unsafe fn sme_32x32_raw(w: *const i8, pb: usize, x: *const i8, all: usize, sg: usize, steps: usize, rs: *const f32, xs: *const f32, y: *mut f32, stride: usize, na: usize, nb: usize, add: bool) { unsafe {
+    // (24 segments: the image transformer's widest matrix, 12288 columns)
+    let mut buf = [std::mem::MaybeUninit::<i32>::uninit(); 24 * 1024];
+    let o = buf.as_mut_ptr() as *mut i32;
+    assert!(sg <= 24);
+    sme!("1:", "zero {{za}}", "mov {k}, {sp}",
+        "2:", "ld1b z0.b, p0/z, [{w0}]", "ld1b z1.b, p0/z, [{w1}]", "ld1b z2.b, p0/z, [{x0}]", "ld1b z3.b, p0/z, [{x1}]",
+        "smopa za0.s, p0/m, p0/m, z0.b, z2.b", "smopa za1.s, p0/m, p0/m, z0.b, z3.b",
+        "smopa za2.s, p0/m, p0/m, z1.b, z2.b", "smopa za3.s, p0/m, p0/m, z1.b, z3.b",
+        "add {w0}, {w0}, #64", "add {w1}, {w1}, #64", "add {x0}, {x0}, #64", "add {x1}, {x1}, #64",
+        "subs {k}, {k}, #1", "b.ne 2b",
+        "mov w12, #0",
+        "3:", "st1w {{za0v.s[w12, 0]}}, p0, [{o}]", "st1w {{za1v.s[w12, 0]}}, p0, [{o}, {q1}, lsl #2]",
+        "st1w {{za2v.s[w12, 0]}}, p0, [{o}, {q2}, lsl #2]", "st1w {{za3v.s[w12, 0]}}, p0, [{o}, {q3}, lsl #2]",
+        "add {o}, {o}, #64", "add x12, x12, #1", "cmp x12, #16", "b.lt 3b",
+        "add {o}, {o}, #3072", "subs {sg}, {sg}, #1", "b.ne 1b",
+        "smstop",
+        w0 = inout(reg) w => _, w1 = inout(reg) w.add(pb) => _, x0 = inout(reg) x => _,
+        x1 = inout(reg) if nb > 0 { x.add(pb) } else { x } => _, k = out(reg) _, sp = in(reg) steps, sg = inout(reg) sg => _,
+        o = inout(reg) o => _, q1 = in(reg) 256usize, q2 = in(reg) 512usize, q3 = in(reg) 768usize);
+    // tile t of a segment: rows 16 (t / 2) .. +16, vectors of group t % 2
+    let rb = rs.add(16 * all);
+    for (t, n) in [(0, na), (1, nb), (2, na), (3, nb)] {
+        let (r, xt) = (if t < 2 { rs } else { rb }, if t % 2 == 0 { xs } else { xs.add(16 * all) });
+        for v in 0..n {
+            let yv = y.add((t % 2 * 16 + v) * stride + t / 2 * 16);
+            let mut f = [vdupq_n_f32(0.0); 4];
+            if add { for i in 0..4 { f[i] = vld1q_f32(yv.add(i * 4)); } }
+            for s in 0..sg {
+                let a = o.add(s * 1024 + t * 256 + v * 16);
+                let x = *xt.add(s * 16 + v);
+                for i in 0..4 {
+                    let z = vmulq_f32(vcvtq_f32_s32(vld1q_s32(a.add(i * 4))), vld1q_f32(r.add(s * 16 + i * 4)));
+                    f[i] = vfmaq_n_f32(f[i], z, x);
+                }
+            }
+            for i in 0..4 { vst1q_f32(yv.add(i * 4), f[i]); }
+        }
+    }
 } }
 #[allow(clippy::too_many_arguments)]
 unsafe fn sme_64x16(w: *const i8, pb: usize, x: *const i8, all: usize, sg: usize, steps: usize, rs: *const f32, xs: *const f32, y: *mut f32, stride: usize, n: usize, add: bool) { unsafe {

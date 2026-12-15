@@ -19,6 +19,13 @@ service `a16`, in place of a llama.cpp launcher (`models-launcher`, disabled), w
 
 ## Recently Completed
 
+- Faster image products, same bits: `sme_32x32_raw` in `src/arm/kern.rs`, used by `mul_strips` only (details in `.ai/PROJECT.md`).
+  Checked: the same bytes as before for 1 step at 1024, the add-on's 2 steps at 1024, and an 8-step edit at 512; `accuracy.sh`: KL
+  0.0956 and 0.0859, top-1 522 and 530, the same bits for 1, 3 and 4 a pass, one hash for all draft settings (as recorded).
+  In Local Image Studio (its own repository): an 8-step 1024 picture took 111 s, 100 s with a prompt read before (it keeps read
+  prompts; the same pixels), against about 170 s before decoding and these changes; sd-cli now runs with `-t 18` (prompt reading
+  12.6 s to 7.8 s, the same result; Z-Image's picture the same).
+
 - Local Image Studio has its own private repository, `nikunjsingh93/local-image-studio` (code, launcher and its source, a README;
   no models or engines). See `.ai/PROJECT.md`. Its working copy is the studio's folder itself, so commit and push there after changing it.
 

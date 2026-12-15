@@ -214,6 +214,7 @@ One 66-token prompt, square pictures:
 | 1024 x 1024, `sd-cli` on the Adreno | 94 s | about 20 min (12 steps, not finished) |
 | 1024 x 1024, `a16 ideogram` | 10.2 s | 3 min 34 s (12 steps) |
 | 1024 x 1024, `a16 ideogram --fast` | 11 s | 1 min 41 s |
+| 1024 x 1024, `a16 ideogram`, faster decoding and products (2026-12-15) | 9.6 s | 1 min 51 s (8 steps, prompt to picture) |
 
 The whole-picture times above decoded in about 70 s at 1024; with direct convolution (`conv_direct_mode = "on"` on `load_vae`)
 it takes 19 s, the same pixels to within 1 in 255. Decoding in tiles took 48 s but changed the colours.
