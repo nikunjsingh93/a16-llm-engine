@@ -50,7 +50,7 @@ Vulkan) helps reading. Since 2026-12-14 it also runs the image transformer of Id
 before each block (hyper-connections), vocabulary 248,320. Every fourth layer is sparse attention, the rest Gated DeltaNet. Each
 layer has 256 experts, 8 used a token, and a shared one. An n-gram table lookup joins at layer 1.
 
-**Local Image Studio**, the owner's image app that uses `a16 ideogram`, is in its own private repository,
+**Local Image Studio**, the owner's image app that uses `a16 ideogram`, is in its own public repository,
 `nikunjsingh93/local-image-studio` (since 2026-12-15): `studio.py` (the server, its sd-cli scripts), `assets/` (the page, the
 editor and brush), and since 2026-12-15 a desktop app (Tauri, in its `desktop/`) that shows the page in its own window and is
 installed into a folder of its own; the older browser launcher (`Launcher.cs`) still works. Models, `sd-cli` and `a16.exe` are not

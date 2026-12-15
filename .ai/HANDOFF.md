@@ -49,7 +49,7 @@ service `a16`, in place of a llama.cpp launcher (`models-launcher`, disabled), w
   prompts; the same pixels), against about 170 s before decoding and these changes; sd-cli now runs with `-t 18` (prompt reading
   12.6 s to 7.8 s, the same result; Z-Image's picture the same).
 
-- Local Image Studio has its own private repository, `nikunjsingh93/local-image-studio` (code, launcher and its source, a README;
+- Local Image Studio has its own public repository, `nikunjsingh93/local-image-studio` (code, launcher and its source, a README;
   no models or engines). See `.ai/PROJECT.md`. Its working copy is the studio's folder itself, so commit and push there after changing it.
 
 - Ideogram editing: `a16 ideogram run ... ref=<npy>` takes a photo's latent (`Model::reference` in `src/ideogram.rs`; details and
