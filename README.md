@@ -13,10 +13,13 @@ compiled. Unzip one, put the model's files in that folder (both `.gguf` parts, a
 
 | Zip | For | Built on |
 |---|---|---|
-| `a16-windows-arm64.zip` | Windows 11 on a Snapdragon X2 (needs SME; not for the X1) | the Snapdragon X2 Elite Extreme above |
+| `a16-windows-arm64.zip` | Windows 11 on a Snapdragon X2 (needs SME; not for the X1) | the Snapdragon X2 Elite Extreme above, for that processor |
+| `a16-linux-x64.zip` | Linux on x86-64 with AVX2 (glibc 2.39 or newer, e.g. Ubuntu 24.04), with a Radeon in the processor or a 4 GB NVIDIA card, or neither | the Ryzen 5 6600H server, for any AVX2 processor (`x86-64-v3`) |
 
-Each build is made for the processor it was built on (`target-cpu=native`), so it may not start on a different one: build it
-yourself (below) if it does not.
+The Windows build is made for its processor (`target-cpu=native`) and may not start on another ARM chip. The Linux one was
+checked on both Linux machines below: on the server `accuracy.sh` gives the figures recorded there (KL 0.089, the same bits,
+one reply for all draft settings) at 19 tokens a second, and on the ThinkPad it wrote 22 tokens a second through its NVIDIA card.
+If a build does not start on yours, build it yourself (below).
 
 ## Run it
 
