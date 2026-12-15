@@ -19,6 +19,9 @@ service `a16`, in place of a llama.cpp launcher (`models-launcher`, disabled), w
 
 ## Recently Completed
 
+- 2026-12-15: Local Image Studio (its own repository) became a desktop app in its own folder and keeps a16 loaded through
+  `a16 ideogram serve`; nothing changed in a16 for it. If serve's output lines change, change the studio too (see PROJECT.md).
+
 - NEON's strips of weights put in SMMLA's order once per strip (`zip_panel`, `neon_16x16z`; image products 4 to 5 % faster, no
   extra memory), and `a16 ideogram serve` (the model stays loaded; jobs on the input). Checked: the same bytes as before (1 step at
   1024; serve's two jobs against run's); `cargo test --release` (8); `accuracy.sh` as recorded (KL 0.0956 and 0.0859, the same bits,

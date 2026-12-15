@@ -50,12 +50,13 @@ Vulkan) helps reading. Since 2026-12-14 it also runs the image transformer of Id
 before each block (hyper-connections), vocabulary 248,320. Every fourth layer is sparse attention, the rest Gated DeltaNet. Each
 layer has 256 experts, 8 used a token, and a shared one. An n-gram table lookup joins at layer 1.
 
-**Local Image Studio**, the owner's web app that uses `a16 ideogram`, is in its own private repository,
+**Local Image Studio**, the owner's image app that uses `a16 ideogram`, is in its own private repository,
 `nikunjsingh93/local-image-studio` (since 2026-12-15): `studio.py` (the server, its sd-cli scripts), `assets/` (the page, the
-editor and brush), and the launcher `Open Image Studio.exe` with its source `Launcher.cs`. It lives in the models folder beside the
-models' folders; models, `sd-cli` and `a16.exe` are not in that repository (a16 is copied into the Ideogram folder's `engine/` after a
-build). A change to `a16 ideogram run`'s settings must be matched there (`render_a16` in `studio.py`). Keep its details out of this
-public repository.
+editor and brush), and since 2026-12-15 a desktop app (Tauri, in its `desktop/`) that shows the page in its own window and is
+installed into a folder of its own; the older browser launcher (`Launcher.cs`) still works. Models, `sd-cli` and `a16.exe` are not
+in that repository (a16 is copied into the Ideogram folder's `engine/` after a build). It keeps a16 loaded with `a16 ideogram serve`
+(`run_kept` in `studio.py`), so a change to serve's or run's settings, or to their `ready`, `step n/m`, `done` and `error:` lines,
+must be matched there. Keep its details out of this public repository.
 
 **Ideogram 4.6 dev** (asked for on 2026-12-14; ARM only). Only the denoising steps run here: `sd-cli` (stable-diffusion.cpp, DGL scripts)
 encodes the prompt with Qwen3-VL 8B and makes the noise and the sigmas (logit-normal), then decodes with the VAE; `scripts/ideogram-draw.py`
