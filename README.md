@@ -204,6 +204,9 @@ and decodes the picture (about 5 s at 512, 19 s at 1024); `scripts/ideogram-draw
 
     python scripts/ideogram-draw.py <folder with engine/sd-cli.exe, weights/ and loras/> "a prompt" out.png [--steps 12] [--seed 42] [--fast]
 
+An app making several pictures can keep the model loaded with `a16 ideogram serve model=<gguf> [lora=...] [idle=120]` and send
+it jobs on its input, a line each with tab-separated `cond= start= sigmas= out= [ref=]`; it answers `done` or `error: ...`.
+
 One 66-token prompt, square pictures:
 
 | | a step | whole picture |
@@ -215,6 +218,7 @@ One 66-token prompt, square pictures:
 | 1024 x 1024, `a16 ideogram` | 10.2 s | 3 min 34 s (12 steps) |
 | 1024 x 1024, `a16 ideogram --fast` | 11 s | 1 min 41 s |
 | 1024 x 1024, `a16 ideogram`, faster decoding and products (2026-12-15) | 9.6 s | 1 min 51 s (8 steps, prompt to picture) |
+| 1024 x 1024, `a16 ideogram --fast`, the same (2026-12-15) | 10 s | 40 to 42 s (prompt read before) |
 
 The whole-picture times above decoded in about 70 s at 1024; with direct convolution (`conv_direct_mode = "on"` on `load_vae`)
 it takes 19 s, the same pixels to within 1 in 255. Decoding in tiles took 48 s but changed the colours.

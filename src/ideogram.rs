@@ -367,32 +367,52 @@ impl Layer {
 }
 
 const USE: &str = "a16 ideogram run model=<gguf> cond=<npy> start=<npy> sigmas=<npy> out=<npy> [lora=<safetensors>] [steps=<n>] [planes=1|2] [exact=1] [time=1] [threads=18] [dump=<folder>] [ref=<npy>]
+a16 ideogram serve model=<gguf> [lora=<safetensors>] [planes=1|2] [exact=1] [threads=18] [idle=<seconds>]
+  keeps the model loaded and reads jobs from its input, one a line, settings apart by tabs: cond= start= sigmas= out= [steps=]
+  [ref=] [time=1] [dump=]; answers each with \"done\" or \"error: ...\" on a line. Ends at the input's end, or after idle seconds
+  without a job.
 a16 ideogram cmp <npy> <npy>";
+const MODEL_KEYS: [&str; 5] = ["model", "lora", "planes", "exact", "threads"];
+const JOB_KEYS: [&str; 8] = ["cond", "start", "sigmas", "out", "steps", "time", "dump", "ref"];
 
-fn run(a: &[String]) -> Result<(), String> {
-    let get = |k: &str| a.iter().find_map(|x| x.strip_prefix(k)?.strip_prefix('='));
-    let need = |k: &str| get(k).ok_or(format!("{k}= is missing\n{USE}"));
-    for x in a { if !["model", "cond", "start", "sigmas", "out", "lora", "steps", "planes", "exact", "time", "threads", "dump", "ref"].contains(&x.split('=').next().unwrap()) { return Err(format!("unknown setting {x}\n{USE}")); } }
-    let (c, x, s) = (crate::npy::load(Path::new(need("cond")?))?, crate::npy::load(Path::new(need("start")?))?, crate::npy::load(Path::new(need("sigmas")?))?);
-    let out = need("out")?;
-    let [1, CH, gh, gw] = x.shape[..] else { return Err(format!("start: shape {:?}", x.shape)) };
-    let steps = get("steps").map_or(Ok(s.d.len() - 1), |v| v.parse().map_err(|_| "steps".to_string()))?.min(s.d.len() - 1);
+fn setting<'a>(a: &'a [String], k: &str) -> Option<&'a str> { a.iter().find_map(|x| x.strip_prefix(k)?.strip_prefix('=')) }
+
+/// The pool and the model as `model=` and the others ask.
+fn open(a: &[String]) -> Result<(Pool, Model, usize), String> {
+    let get = |k: &str| setting(a, k);
     let nt = get("threads").map_or(Ok(crate::pool::all()), |v| v.parse().map_err(|_| "threads".to_string()))?.clamp(1, crate::pool::all());
     let lora = get("lora").map(|p| Lora::open(Path::new(p))).transpose()?;
     if let Some(l) = &lora { println!("add-on: {} tensors", l.len()); }
     let pool = Pool::new(nt);
     let t = Instant::now();
-    let mut m = Model::open(Path::new(need("model")?), lora, get("exact") == Some("1"), get("planes") == Some("2"), &pool);
+    let m = Model::open(Path::new(get("model").ok_or(format!("model= is missing\n{USE}"))?), lora, get("exact") == Some("1"), get("planes") == Some("2"), &pool);
     println!("loaded {} layers in {:.2} s", m.layers(), t.elapsed().as_secs_f64());
+    Ok((pool, m, nt))
+}
+
+fn run(a: &[String]) -> Result<(), String> {
+    for x in a { if !MODEL_KEYS.contains(&x.split('=').next().unwrap()) && !JOB_KEYS.contains(&x.split('=').next().unwrap()) { return Err(format!("unknown setting {x}\n{USE}")); } }
+    let (pool, mut m, nt) = open(a)?;
+    job(&mut m, &pool, nt, a)
+}
+
+/// One picture's steps: cond= start= sigmas= out= and the rest.
+fn job(m: &mut Model, pool: &Pool, nt: usize, a: &[String]) -> Result<(), String> {
+    let get = |k: &str| setting(a, k);
+    let need = |k: &str| get(k).ok_or(format!("{k}= is missing\n{USE}"));
+    let (c, x, s) = (crate::npy::load(Path::new(need("cond")?))?, crate::npy::load(Path::new(need("start")?))?, crate::npy::load(Path::new(need("sigmas")?))?);
+    let out = need("out")?;
+    let [1, CH, gh, gw] = x.shape[..] else { return Err(format!("start: shape {:?}", x.shape)) };
+    let steps = get("steps").map_or(Ok(s.d.len() - 1), |v| v.parse().map_err(|_| "steps".to_string()))?.min(s.d.len() - 1);
     m.dump = get("dump").map(String::from);
     let t = Instant::now();
-    let mut text = m.prompt(&pool, &c.d);
+    let mut text = m.prompt(pool, &c.d);
     let (mut rh, mut rw) = (0, 0);
     if let Some(r) = get("ref") {
         let r = crate::npy::load(Path::new(r))?;
         let [1, CH, h, w] = r.shape[..] else { return Err(format!("ref: shape {:?}", r.shape)) };
         if h % 2 + w % 2 > 0 { return Err("ref: its height and width must be even".into()); }
-        let (t, a, b) = m.reference(&pool, &r.d, h, w);
+        let (t, a, b) = m.reference(pool, &r.d, h, w);
         text.extend(t);
         (rh, rw) = (a, b);
         println!("picture to edit: {} tokens", rh * rw);
@@ -403,13 +423,37 @@ fn run(a: &[String]) -> Result<(), String> {
     let t0 = Instant::now();
     for i in 0..steps {
         let (t, mut laps) = (Instant::now(), Laps::default());
-        let v = m.step(&pool, &mut w, &text, &x, gh, gw, s.d[i], &mut laps);
+        let v = m.step(pool, &mut w, &text, &x, gh, gw, s.d[i], &mut laps);
         for (x, v) in x.iter_mut().zip(&v) { *x += (s.d[i + 1] - s.d[i]) * v; }
         println!("step {}/{steps} in {:.2} s", i + 1, t.elapsed().as_secs_f64());
         if get("time") == Some("1") { println!("  {}", LAPS.iter().zip(laps.0).map(|(n, t)| format!("{n} {t:.2}")).collect::<Vec<_>>().join(", ")); }
     }
     println!("{steps} steps in {:.2} s", t0.elapsed().as_secs_f64());
     crate::npy::save(Path::new(out), &[1, CH, gh, gw], &x)
+}
+
+/// The model stays loaded; jobs come on the input.
+fn serve(a: &[String]) -> Result<(), String> {
+    for x in a { if !MODEL_KEYS.contains(&x.split('=').next().unwrap()) && !x.starts_with("idle=") { return Err(format!("unknown setting {x}\n{USE}")); } }
+    let idle = setting(a, "idle").map_or(Ok(u64::MAX / 4), |v| v.parse::<u64>().map_err(|_| "idle".to_string()))?;
+    let (pool, mut m, nt) = open(a)?;
+    println!("ready");
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || for l in std::io::stdin().lines() { if l.is_err() || tx.send(l.unwrap()).is_err() { break; } });
+    use std::io::Write;
+    loop {
+        let Ok(line) = rx.recv_timeout(std::time::Duration::from_secs(idle)) else { break };
+        let line = line.trim();
+        if line.is_empty() { continue; }
+        let args: Vec<String> = line.split('\t').map(String::from).collect();
+        let r = match args.iter().find(|x| !JOB_KEYS.contains(&x.split('=').next().unwrap())) {
+            Some(x) => Err(format!("unknown setting {x}")),
+            None => job(&mut m, &pool, nt, &args),
+        };
+        match r { Ok(()) => println!("done"), Err(e) => println!("error: {}", e.replace('\n', " ")) }
+        let _ = std::io::stdout().flush();
+    }
+    Ok(())
 }
 fn cmp(a: &str, b: &str) -> Result<(), String> {
     let (a, b) = (crate::npy::load(Path::new(a))?.d, crate::npy::load(Path::new(b))?.d);
@@ -423,6 +467,7 @@ pub fn cli() {
     let a: Vec<String> = std::env::args().skip(2).collect();
     let r = match a.first().map(|s| s.as_str()) {
         Some("run") => run(&a[1..]),
+        Some("serve") => serve(&a[1..]),
         Some("cmp") if a.len() == 3 => cmp(&a[1], &a[2]),
         _ => Err(USE.into()),
     };

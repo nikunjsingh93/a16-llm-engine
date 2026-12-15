@@ -270,6 +270,14 @@ unsafe fn mul2(sme: bool, w: Pan, r0: usize, r1: usize, x: Pk, y: *mut f32, stri
         let (sg, add) = (part.min(all - s0), add || s0 > 0);
         let wp = |r: usize| w.p.add(r * w.cols + s0 * st * 64) as *const i8;
         let rs = |r: usize| w.rs.add(r * all + s0 * 16);
+        // NEON in strips (`raw`, one segment): this strip's rows, put once in the order SMMLA takes them
+        let zipped = raw && !sme && r0 < r1;
+        let mut zb = [std::mem::MaybeUninit::<i8>::uninit(); 4 * 8192];
+        let zb = zb.as_mut_ptr() as *mut i8;
+        if zipped {
+            assert!(sg == 1 && (r1 - r0) / 16 * st * 64 <= 4 * 8192);
+            for (i, r) in (r0..r1).step_by(16).enumerate() { zip_panel(wp(r), st, zb.add(i * st * 64)); }
+        }
         let mut v = 0;
         while v < g {
             let n = x.n - v * 16;
@@ -290,6 +298,7 @@ unsafe fn mul2(sme: bool, w: Pan, r0: usize, r1: usize, x: Pk, y: *mut f32, stri
             let mut mm = [std::mem::MaybeUninit::<i8>::uninit(); 16 * 12288];
             let mm = mm.as_mut_ptr() as *mut i8;
             if r < r1 { pack_mm(xp, sg * st * 4, mm); }
+            if zipped { while r < r1 { neon_16x16z(zb.add((r - r0) / 16 * st * 64), mm, st, rs(r), xs, yo.add(r - r0), stride, n, add); r += 16; } }
             while r < r1 { neon_16x16(wp(r), mm, sg, st, rs(r), xs, yo.add(r - r0), stride, n, add); r += 16; }
             v += 1;
         }
@@ -303,6 +312,48 @@ unsafe fn pack_mm(x: *const i8, cols: usize, o: *mut i8) { unsafe {
         let o = o.add((g / 2 * cols / 8 + c) * 64 + g % 2 * 32);
         vst1q_s8(o, vreinterpretq_s8_s32(vzip1q_s32(a, b)));
         vst1q_s8(o.add(16), vreinterpretq_s8_s32(vzip2q_s32(a, b)));
+    } }
+} }
+/// One segment of a 16-row panel (`steps` steps of 4 columns) in the order `neon_16x16` makes of it: for each pair of steps
+/// and each half of the rows, two rows of 8 columns a register.
+unsafe fn zip_panel(w: *const i8, steps: usize, o: *mut i8) { unsafe {
+    for c in 0..steps / 2 { for q in 0..2 {
+        let p = w.add(q * 32 + c * 128);
+        let l = |o: usize| vreinterpretq_s32_s8(vld1q_s8(p.add(o)));
+        let (a0, b0, a1, b1) = (l(0), l(64), l(16), l(80));
+        let o = o.add((c * 2 + q) * 64);
+        for (i, z) in [vzip1q_s32(a0, b0), vzip2q_s32(a0, b0), vzip1q_s32(a1, b1), vzip2q_s32(a1, b1)].into_iter().enumerate() {
+            vst1q_s8(o.add(i * 16), vreinterpretq_s8_s32(z));
+        }
+    } }
+} }
+/// `neon_16x16` for one segment of a panel that `zip_panel` put in order: the same products in the same order.
+#[allow(clippy::too_many_arguments)]
+unsafe fn neon_16x16z(w: *const i8, x: *const i8, steps: usize, rs: *const f32, xs: *const f32, y: *mut f32, stride: usize, n: usize, add: bool) { unsafe {
+    let cols = steps * 4;
+    for h in 0..n.div_ceil(8) { for q in 0..2 {
+        let (x, y) = (x.add(h * cols * 8), y.add(h * 8 * stride + q * 8));
+        let nv = (n - h * 8).min(8);
+        let mut f = [[vdupq_n_f32(0.0); 2]; 8];
+        if add { for v in 0..nv { f[v] = [vld1q_f32(y.add(v * stride)), vld1q_f32(y.add(v * stride + 4))]; } }
+        let mut a = [[vdupq_n_s32(0); 4]; 4];
+        for c in 0..steps / 2 {
+            let (p, x) = (w.add((c * 2 + q) * 64), x.add(c * 64));
+            let ws = [0, 1, 2, 3].map(|i| vreinterpretq_s32_s8(vld1q_s8(p.add(i * 16))));
+            for j in 0..4 {
+                let xv = vld1q_s8(x.add(j * 16));
+                for i in 0..4 {
+                    asm!(".arch_extension i8mm", "smmla {0:v}.4s, {1:v}.16b, {2:v}.16b", inout(vreg) a[i][j], in(vreg) ws[i], in(vreg) xv, options(pure, nomem, nostack));
+                }
+            }
+        }
+        let r = [vld1q_f32(rs.add(q * 8)), vld1q_f32(rs.add(q * 8 + 4))];
+        for v in 0..8 { for i in 0..2 {
+            let (u, t) = (a[i * 2][v / 2], a[i * 2 + 1][v / 2]);
+            let z = if v % 2 == 0 { vuzp1q_s32(u, t) } else { vuzp2q_s32(u, t) };
+            f[v][i] = vfmaq_n_f32(f[v][i], vmulq_f32(vcvtq_f32_s32(z), r[i]), *xs.add(h * 8 + v));
+        } }
+        for v in 0..nv { vst1q_f32(y.add(v * stride), f[v][0]); vst1q_f32(y.add(v * stride + 4), f[v][1]); }
     } }
 } }
 /// 16 rows times a group of n vectors, as pack_mm left it, 8 by 8.

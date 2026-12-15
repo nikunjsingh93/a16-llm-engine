@@ -82,7 +82,13 @@ the add-on's 2 steps at 1024, an 8-step edit at 512; `accuracy.sh` as recorded).
 streaming mode. SME alone (3 threads, 512): 2.9 to 3.6 TMAC/s; all threads: the products about 9 % faster at 1024, a step 9.6 s.
 Tried, no gain: unrolling the SME loop by two; work items of 64 or 128 rows (`ROWS`). Attention (2.6 s at 1024) is 5.4 TMAC of f16
 a step, about 2 T/s on the SME units, near their limit; all 18 threads help (0.19 s at 512, against 0.42 s with the 3 SME threads).
-The NEON products would need the weights in a second layout (about 9 GB more) to drop their zips: not done.
+NEON in strips now puts its 32-row strip of one segment in SMMLA's order once (`zip_panel`, 16 KB on the stack) and reuses it for
+every group of vectors (`neon_16x16z`): the same products in the same order, the products 4 to 5 % faster at 1024 (6.53 against
+6.83 s a step), without the second copy of the weights (about 9 GB) that doing it at load would take.
+
+`a16 ideogram serve model= [lora=] [idle=s]` keeps the model loaded and takes jobs on its input (a line each, settings apart by
+tabs), answering `done` or `error: ...`; it ends at the input's end or after `idle` seconds without a job. Loading takes about 2 s
+(1.9 s with the add-on), which is what it saves; the outputs are the same bytes as `run`'s. At 1024 it holds about 15 GB.
 
 At 1024 x 1024 (4162 tokens): 10.2 s a step (attention 2.6 of it), one step agrees with sd-cli at cosine 0.9997; 2 steps with
 the add-on 22 s. sd-cli on the Adreno takes 94 s a step there. Decoding (sd-cli, GPU) takes about 70 s whole, 19 s with

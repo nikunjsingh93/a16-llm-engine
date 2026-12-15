@@ -19,6 +19,13 @@ service `a16`, in place of a llama.cpp launcher (`models-launcher`, disabled), w
 
 ## Recently Completed
 
+- NEON's strips of weights put in SMMLA's order once per strip (`zip_panel`, `neon_16x16z`; image products 4 to 5 % faster, no
+  extra memory), and `a16 ideogram serve` (the model stays loaded; jobs on the input). Checked: the same bytes as before (1 step at
+  1024; serve's two jobs against run's); `cargo test --release` (8); `accuracy.sh` as recorded (KL 0.0956 and 0.0859, the same bits,
+  one hash). Its writing speed was lower in that run (28 to 39 tokens a second against 35 to 46 that morning) after an hour of
+  benchmarks; that path did not change, so heat is likely, but not checked. Local Image Studio uses serve, ending it after 2 idle
+  minutes: Fast at 1024 in 40 to 42 s, 8 steps at 1024 in 107 s (hot laptop), the same pixels as before.
+
 - Faster image products, same bits: `sme_32x32_raw` in `src/arm/kern.rs`, used by `mul_strips` only (details in `.ai/PROJECT.md`).
   Checked: the same bytes as before for 1 step at 1024, the add-on's 2 steps at 1024, and an 8-step edit at 512; `accuracy.sh`: KL
   0.0956 and 0.0859, top-1 522 and 530, the same bits for 1, 3 and 4 a pass, one hash for all draft settings (as recorded).
