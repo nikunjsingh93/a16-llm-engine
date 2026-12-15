@@ -50,6 +50,13 @@ Vulkan) helps reading. Since 2026-12-14 it also runs the image transformer of Id
 before each block (hyper-connections), vocabulary 248,320. Every fourth layer is sparse attention, the rest Gated DeltaNet. Each
 layer has 256 experts, 8 used a token, and a shared one. An n-gram table lookup joins at layer 1.
 
+**Local Image Studio**, the owner's web app that uses `a16 ideogram`, is in its own private repository,
+`nikunjsingh93/local-image-studio` (since 2026-12-15): `studio.py` (the server, its sd-cli scripts), `assets/` (the page, the
+editor and brush), and the launcher `Open Image Studio.exe` with its source `Launcher.cs`. It lives in the models folder beside the
+models' folders; models, `sd-cli` and `a16.exe` are not in that repository (a16 is copied into the Ideogram folder's `engine/` after a
+build). A change to `a16 ideogram run`'s settings must be matched there (`render_a16` in `studio.py`). Keep its details out of this
+public repository.
+
 **Ideogram 4.6 dev** (asked for on 2026-12-14; ARM only). Only the denoising steps run here: `sd-cli` (stable-diffusion.cpp, DGL scripts)
 encodes the prompt with Qwen3-VL 8B and makes the noise and the sigmas (logit-normal), then decodes with the VAE; `scripts/ideogram-draw.py`
 joins the three. One stream of 34 equal blocks, width 4608, 18 heads of 256, MLP 12288 (SwiGLU), adaLN (scale and tanh gate, no shift);

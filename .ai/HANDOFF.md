@@ -2,7 +2,7 @@
 
 ## Last Updated
 
-Date: 2026-12-14
+Date: 2026-12-15
 Agent: Claude Code (Opus 5.5)
 
 ## Current State
@@ -19,10 +19,13 @@ service `a16`, in place of a llama.cpp launcher (`models-launcher`, disabled), w
 
 ## Recently Completed
 
+- Local Image Studio has its own private repository, `nikunjsingh93/local-image-studio` (code, launcher and its source, a README;
+  no models or engines). See `.ai/PROJECT.md`. Its working copy is the studio's folder itself, so commit and push there after changing it.
+
 - Ideogram editing: `a16 ideogram run ... ref=<npy>` takes a photo's latent (`Model::reference` in `src/ideogram.rs`; details and
   checks in `.ai/PROJECT.md`). Checked: one step at 512 agrees with sd-cli at cosine 0.9994; without `ref=` the same bytes as before
   (1 step at 1024); `cargo test --release` (8) pass. Kernels unchanged, so `accuracy.sh` was not rerun. Decoding at 1024 went from 72 s
-  to 19 s with `conv_direct_mode = "on"` (also in `scripts/ideogram-draw.py`). Image Studio (outside the repository) now has an Edit
+  to 19 s with `conv_direct_mode = "on"` (also in `scripts/ideogram-draw.py`). Image Studio (its own repository) now has an Edit
   mode: a photo, a brush mask (the new picture inside it, the photo itself outside, blended over 16 px) or none (the whole photo by the
   prompt); it adds "Keep everything else the same." when the prompt says nothing of keeping. Measured there: a brush edit at 512 x 384
   in 36 s, at 1024 x 768 in 1 min 55 s; outside the mask the pixels are the photo's exactly. Lesson: name the thing to change ("the white
@@ -36,7 +39,7 @@ service `a16`, in place of a llama.cpp launcher (`models-launcher`, disabled), w
   odd token count. Checked: `a16 ideogram` gives the same bits as the separate program (3 steps, and 2 with the add-on); a16's tower
   (color.jpg, gray.jpg) and the 600 rows of `p600` logits are the same bits as before; `cargo test --release` (8) and `a16 pool` pass;
   `accuracy.sh`: KL 0.0956 and 0.0859, top-1 522 and 530, the same bits for 1, 3 and 4 a pass, one hash for all draft settings (as recorded).
-  Image Studio (outside the repository) calls `a16.exe ideogram run` up to 1024 px, with a Fast option (the add-on, 2 steps) and
+  Image Studio (its own repository) calls `a16.exe ideogram run` up to 1024 px, with a Fast option (the add-on, 2 steps) and
   8 steps by default; the owner wants a picture within about 3 minutes. Measured there at 1024: Fast 1 min 41 s, 12 steps 3 min 34 s
   (8 steps estimated at 2.7 min, not run). At 1024: one step agrees with sd-cli at cosine 0.9997. Not run: 2048.
   Next: why the products reach 4.8 TMAC/s here against a16's 7.2 (decoding is solved, see above).
