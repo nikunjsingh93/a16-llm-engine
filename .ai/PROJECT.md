@@ -54,7 +54,10 @@ layer has 256 experts, 8 used a token, and a shared one. An n-gram table lookup 
 `nikunjsingh93/local-image-studio` (since 2026-12-15): `studio.py` (the server, its sd-cli scripts), `assets/` (the page, the
 editor and brush), and since 2026-12-15 a desktop app (Tauri, in its `desktop/`) that shows the page in its own window and is
 installed into a folder of its own; the older browser launcher (`Launcher.cs`) still works. Models, `sd-cli` and `a16.exe` are not
-in that repository (a16 is copied into the Ideogram folder's `engine/` after a build). It keeps a16 loaded with `a16 ideogram serve`
+in that repository; since 2026-12-15 the app carries its engines in its own `engines` folder and in its release zip, so a new a16
+build is copied there (the studio's `desktop/package.ps1 -Engines`). The studio uses a16 only on processors with SME, since
+this build (`target-cpu=native` on an X2) uses SME and SVE unconditionally. `scripts/ideogram-draw.py` still expects a folder with
+`engine/sd-cli.exe`, `weights/` and `loras/`: on the owner's laptop that layout is gone, so make one (links or copies) to use it. It keeps a16 loaded with `a16 ideogram serve`
 (`run_kept` in `studio.py`), so a change to serve's or run's settings, or to their `ready`, `step n/m`, `done` and `error:` lines,
 must be matched there. Keep its details out of this public repository.
 

@@ -19,6 +19,9 @@ service `a16`, in place of a llama.cpp launcher (`models-launcher`, disabled), w
 
 ## Recently Completed
 
+- 2026-12-15, evening: Local Image Studio (its own repository) now ships `a16.exe` inside its app and release; the Ideogram model
+  folder on the owner's laptop no longer has `engine/`. Nothing changed in a16.
+
 - 2026-12-15: Local Image Studio (its own repository) became a desktop app in its own folder and keeps a16 loaded through
   `a16 ideogram serve`; nothing changed in a16 for it. If serve's output lines change, change the studio too (see PROJECT.md).
 
