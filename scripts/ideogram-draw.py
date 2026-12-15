@@ -22,7 +22,7 @@ fn main() {
 '''
 END = '''# version: 0.0.0
 fn main() {
-    vae = load_vae(@VAE@, family = "ideogram4_6", backend = "GPUOpenCL")
+    vae = load_vae(@VAE@, family = "ideogram4_6", backend = "GPUOpenCL", conv_direct_mode = "on")
     image::save(@PNG@, vae_decode(vae, dit_to_vae_latents(vae, tensor::load(@LATENT@))))
     return {}
 }

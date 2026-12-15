@@ -58,14 +58,20 @@ Q4_K and Q8_0 go to int8 (`W8`); the 2-step add-on (LoRA, rank 32 on q, k, v and
 (NEON a 512-column strip at a time, to keep the weights in L1; a16's own `mul` keeps its order of additions). Attention: f16 on the SME
 units with the vision tower's `tile`, `pack`, `put2` and `softmax`. `exact=1` does the products in f32 (attention stays f16).
 
+Editing (`ref=`): the photo's latent [128][h][w] becomes tokens of 4 x 4 autoencoder cells (2 x 2 of the latent's) through
+`ref_latent_proj`, placed after the prompt's, with the indicator of the prompt (0) and `reference_latent_indicator` 1; rope (n, n + y,
+n + x) with n the prompt's length. One step at 512 agrees with sd-cli's `predictor(..., ref_latents = [...])` at cosine 0.9994 (no
+photo: 0.39; the channels in the other order: 0.48). The text encoder takes no picture for this family. Without `ref=` the bits are
+the same as before.
+
 Ideogram reference (512 x 512, 66 prompt tokens, seed 42; files in no commit): one step agrees with stable-diffusion.cpp at cosine 0.9996
 (its own GPU and CPU runs: 0.9998). After 12 steps, relative difference from `exact=1`: int8 0.34, two planes 0.28, stable-diffusion.cpp
 0.22; the pictures look alike. Speed: 2.3 to 2.7 s a step (sd-cli on the Adreno: 7.5 s); SME alone 3.3 TMAC/s, NEON 3.6, together 4.2,
 about 4.8 with strips. Smaller token blocks were slower.
 
 At 1024 x 1024 (4162 tokens): 10.2 s a step (attention 2.6 of it), one step agrees with sd-cli at cosine 0.9997; 2 steps with
-the add-on 22 s. sd-cli on the Adreno takes 94 s a step there. Decoding (sd-cli, GPU) takes about 70 s whole; tiled, 48 s but with
-shifted colours, so whole. sd-cli on the CPU: 239 s. Not run at 2048.
+the add-on 22 s. sd-cli on the Adreno takes 94 s a step there. Decoding (sd-cli, GPU) takes about 70 s whole, 19 s with
+`conv_direct_mode = "on"` (pixels within 1 in 255, PSNR 69); tiled, 48 s but with shifted colours. Flash attention in the VAE: 71 s. sd-cli on the CPU: 239 s. Not run at 2048.
 
 **Tensor types the loader takes**: experts Q4_K, Q5_K, Q6_K or Q8_0; the n-gram table Q5_0, 128 wide; the dense matrices are
 turned into int8 (Q8_0 in the tested file). Other types stop with a panic.

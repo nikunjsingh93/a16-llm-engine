@@ -19,6 +19,16 @@ service `a16`, in place of a llama.cpp launcher (`models-launcher`, disabled), w
 
 ## Recently Completed
 
+- Ideogram editing: `a16 ideogram run ... ref=<npy>` takes a photo's latent (`Model::reference` in `src/ideogram.rs`; details and
+  checks in `.ai/PROJECT.md`). Checked: one step at 512 agrees with sd-cli at cosine 0.9994; without `ref=` the same bytes as before
+  (1 step at 1024); `cargo test --release` (8) pass. Kernels unchanged, so `accuracy.sh` was not rerun. Decoding at 1024 went from 72 s
+  to 19 s with `conv_direct_mode = "on"` (also in `scripts/ideogram-draw.py`). Image Studio (outside the repository) now has an Edit
+  mode: a photo, a brush mask (the new picture inside it, the photo itself outside, blended over 16 px) or none (the whole photo by the
+  prompt); it adds "Keep everything else the same." when the prompt says nothing of keeping. Measured there: a brush edit at 512 x 384
+  in 36 s, at 1024 x 768 in 1 min 55 s; outside the mask the pixels are the photo's exactly. Lesson: name the thing to change ("the white
+  bus on the right"); "the bus" was copied unchanged at 1024. The studio also stops its server about 10 s after its last tab closes, and
+  a second copy can no longer bind the same port on Windows.
+
 - Ideogram 4.6 dev's image transformer is a command of a16 now (`a16 ideogram run`, `src/ideogram.rs`, `src/npy.rs`, `scripts/ideogram-*.py`),
   moved in from a separate project so that both use the same kernels, threads and GGUF reader. Shared code changed: `mul1` takes the
   columns `part` segments at a time (`mul` passes all of them, `mul_strips` one for NEON), its NEON buffer is 12288 columns wide, the SME
@@ -29,8 +39,7 @@ service `a16`, in place of a llama.cpp launcher (`models-launcher`, disabled), w
   Image Studio (outside the repository) calls `a16.exe ideogram run` up to 1024 px, with a Fast option (the add-on, 2 steps) and
   8 steps by default; the owner wants a picture within about 3 minutes. Measured there at 1024: Fast 1 min 41 s, 12 steps 3 min 34 s
   (8 steps estimated at 2.7 min, not run). At 1024: one step agrees with sd-cli at cosine 0.9997. Not run: 2048.
-  Next: decoding is 70 s of a 1024 picture (a faster decoder that keeps the colours would help most), and why the products reach
-  4.8 TMAC/s here against a16's 7.2.
+  Next: why the products reach 4.8 TMAC/s here against a16's 7.2 (decoding is solved, see above).
 
 - Every SME block (`sme!` in `src/arm/kern.rs` and `tools/exact`, `tile` in `src/arm/vision.rs`, `tools/probe`) now names p2 to p15 as
   clobbered too: smstart and smstop clear them. Found in the image engine, where a loop after `tile` wrote zeros. Here it was latent only:

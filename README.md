@@ -200,7 +200,7 @@ It answers this computer only (the Linux launcher can let others in, with a key)
 
 On the Zenbook, a16 also runs the image transformer of Ideogram 4.6 dev (Q4_K_M GGUF), the slow part
 of making a picture. [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp)'s `sd-cli` still reads the prompt (about 3 s)
-and decodes the picture (about 8 s); `scripts/ideogram-draw.py` joins the three:
+and decodes the picture (about 5 s at 512, 19 s at 1024); `scripts/ideogram-draw.py` joins the three:
 
     python scripts/ideogram-draw.py <folder with engine/sd-cli.exe, weights/ and loras/> "a prompt" out.png [--steps 12] [--seed 42] [--fast]
 
@@ -215,8 +215,14 @@ One 66-token prompt, square pictures:
 | 1024 x 1024, `a16 ideogram` | 10.2 s | 3 min 34 s (12 steps) |
 | 1024 x 1024, `a16 ideogram --fast` | 11 s | 1 min 41 s |
 
-At 1024, decoding the picture on the GPU takes about 70 s of that. Decoding in tiles took 48 s but changed the colours.
-The pictures look like `sd-cli`'s. The add-on is less sure of lettering at 512; at 1024 its lettering was good. 2048 has not been run.
+The whole-picture times above decoded in about 70 s at 1024; with direct convolution (`conv_direct_mode = "on"` on `load_vae`)
+it takes 19 s, the same pixels to within 1 in 255. Decoding in tiles took 48 s but changed the colours.
+The pictures look like `sd-cli`'s.
+
+To edit a picture, give `a16 ideogram run` its latent as `ref=<npy>` (`vae_to_dit_latents(vae, vae_encode(vae, photo, ...,
+posterior = "mode"))` in sd-cli, at the new picture's size) and say the change in the prompt, e.g. "Replace the white bus on the
+right with a yellow taxi. Keep everything else the same." Vaguer prompts were copied unchanged. The photo adds a quarter as many
+tokens as the picture has: 8 steps at 1024 x 768 took 1 min 55 s in all. The add-on is less sure of lettering at 512; at 1024 its lettering was good. 2048 has not been run.
 
 ## Tests
 

@@ -93,8 +93,9 @@ fn add_norm(h: *mut f32, x: *const f32, w: &[f32], g: &[f32]) { unsafe {
 pub struct Work { n: usize, block: usize, h: P<f32>, z: P<f32>, y: P<f32>, y2: P<f32>, a: P<f32>, qp: P<u32>, kp: P<u32>, vp: P<u32>,
     xp: P<i8>, xs: P<f32>, xp2: P<i8>, xs2: P<f32>, f: P<f32>, tmp: Vec<P<u8>>, tmp_n: usize, cos: Vec<f32>, sin: Vec<f32> }
 
-/// Where the tokens are: the prompt's at 0.., the picture's far away on a grid.
-fn angles(text: usize, gh: usize, gw: usize) -> (Vec<f32>, Vec<f32>) {
+/// Where the tokens are: the prompt's at 0.., then a reference picture's grid (`rh` x `rw`, none if 0) from where the
+/// prompt ends, the picture's far away on a grid.
+fn angles(text: usize, rh: usize, rw: usize, gh: usize, gw: usize) -> (Vec<f32>, Vec<f32>) {
     let half = HW / 2;
     let om: Vec<f32> = (0..half).map(|i| 1.0 / 5_000_000f32.powf(2.0 * i as f32 / HW as f32)).collect();
     let (mut c, mut s) = (vec![], vec![]);
@@ -104,17 +105,19 @@ fn angles(text: usize, gh: usize, gw: usize) -> (Vec<f32>, Vec<f32>) {
         s.push(a.sin());
     };
     for i in 0..text { one([i as f32; 3]); }
+    for y in 0..rh { for x in 0..rw { one([text as f32, (text + y) as f32, (text + x) as f32]); } }
     for y in 0..gh { for x in 0..gw { one([65536.0, (65536 + y) as f32, (65536 + x) as f32]); } }
     (c, s)
 }
 
 impl Work {
-    pub fn new(text: usize, gh: usize, gw: usize, nt: usize) -> Work {
+    /// `text` tokens, a reference grid of `rh` x `rw` among them at their end (or 0 x 0), then the picture's.
+    pub fn new(text: usize, rh: usize, rw: usize, gh: usize, gw: usize, nt: usize) -> Work {
         let n = text + gh * gw;
         let m = n.div_ceil(32) * 32;
         // equal blocks, so that none is a short rest
         let b = m.div_ceil(m.div_ceil(BLOCK)).div_ceil(32) * 32;
-        let (cos, sin) = angles(text, gh, gw);
+        let (cos, sin) = angles(text - rh * rw, rh, rw, gh, gw);
         let hp = NH * HW * m / 2;
         let tmp_n = (32 * HW * 8 + m * 32 * 6 + 4096).max(FF * 16 * 2);
         Work { n, block: b, h: P::new(m * D), z: P::new(b * D), y: P::new(b * 3 * D), y2: P::new(b * FF), a: P::new(m * D), qp: P::new(hp), kp: P::new(hp), vp: P::new(hp),
@@ -172,6 +175,31 @@ impl Model {
         pool.run(pool.n, &|th: &Th| th.each(D / 16, |r| unsafe { gemm(w.as_ptr(), COND, r * 16, r * 16 + 16, x.as_ptr(), n, p.at(0), D) }));
         for o in o.chunks_exact_mut(D) { for i in 0..D { o[i] += b[i] + ind[i] + rf[i]; } }
         o
+    }
+
+    /// A picture to edit, from its latent ([128][h][w], as the picture's): tokens of 4 x 4 of the autoencoder's own
+    /// cells, a quarter as many as a picture of its size has. Returns them and their grid.
+    pub fn reference(&self, pool: &Pool, l: &[f32], h: usize, w: usize) -> (Vec<f32>, usize, usize) {
+        let (rh, rw) = (h / 2, w / 2);
+        let (pw, pb) = (self.g.f32s("ref_latent_proj.weight"), self.g.f32s("ref_latent_proj.bias"));
+        let (ind, rf) = (self.g.f32s("embed_image_indicator.weight"), self.g.f32s("reference_latent_indicator.weight"));
+        let rc = pw.len() / D;
+        // a token's channel [qy][qx][c] is the autoencoder's channel c at (4 Y + qy, 4 X + qx), which the latent keeps as
+        // channel c 4 + py 2 + px at (2 Y + qy / 2, 2 X + qx / 2), py = qy % 2, px = qx % 2
+        let mut x = vec![0f32; rh * rw * rc];
+        for ty in 0..rh { for tx in 0..rw { for k in 0..rc {
+            let (q, c) = (k / 32, k % 32);
+            let (qy, qx) = (q / 4, q % 4);
+            let ch = c * 4 + qy % 2 * 2 + qx % 2;
+            x[(ty * rw + tx) * rc + k] = l[(ch * h + 2 * ty + qy / 2) * w + 2 * tx + qx / 2];
+        } } }
+        let n = rh * rw;
+        let mut o = vec![0f32; n * D];
+        let p = P(o.as_mut_ptr());
+        pool.run(pool.n, &|th: &Th| th.each(D / 16, |r| unsafe { gemm(pw.as_ptr(), rc, r * 16, r * 16 + 16, x.as_ptr(), n, p.at(0), D) }));
+        // like the prompt's tokens it is no picture to make (indicator 0), and it is a reference (1)
+        for o in o.chunks_exact_mut(D) { for i in 0..D { o[i] += pb[i] + ind[i] + rf[D + i]; } }
+        (o, rh, rw)
     }
 
     /// y = x W' for the n rows of x, each `cols` long.
@@ -338,13 +366,13 @@ impl Layer {
     }
 }
 
-const USE: &str = "a16 ideogram run model=<gguf> cond=<npy> start=<npy> sigmas=<npy> out=<npy> [lora=<safetensors>] [steps=<n>] [planes=1|2] [exact=1] [time=1] [threads=18] [dump=<folder>]
+const USE: &str = "a16 ideogram run model=<gguf> cond=<npy> start=<npy> sigmas=<npy> out=<npy> [lora=<safetensors>] [steps=<n>] [planes=1|2] [exact=1] [time=1] [threads=18] [dump=<folder>] [ref=<npy>]
 a16 ideogram cmp <npy> <npy>";
 
 fn run(a: &[String]) -> Result<(), String> {
     let get = |k: &str| a.iter().find_map(|x| x.strip_prefix(k)?.strip_prefix('='));
     let need = |k: &str| get(k).ok_or(format!("{k}= is missing\n{USE}"));
-    for x in a { if !["model", "cond", "start", "sigmas", "out", "lora", "steps", "planes", "exact", "time", "threads", "dump"].contains(&x.split('=').next().unwrap()) { return Err(format!("unknown setting {x}\n{USE}")); } }
+    for x in a { if !["model", "cond", "start", "sigmas", "out", "lora", "steps", "planes", "exact", "time", "threads", "dump", "ref"].contains(&x.split('=').next().unwrap()) { return Err(format!("unknown setting {x}\n{USE}")); } }
     let (c, x, s) = (crate::npy::load(Path::new(need("cond")?))?, crate::npy::load(Path::new(need("start")?))?, crate::npy::load(Path::new(need("sigmas")?))?);
     let out = need("out")?;
     let [1, CH, gh, gw] = x.shape[..] else { return Err(format!("start: shape {:?}", x.shape)) };
@@ -358,8 +386,18 @@ fn run(a: &[String]) -> Result<(), String> {
     println!("loaded {} layers in {:.2} s", m.layers(), t.elapsed().as_secs_f64());
     m.dump = get("dump").map(String::from);
     let t = Instant::now();
-    let text = m.prompt(&pool, &c.d);
-    let mut w = Work::new(text.len() / D, gh, gw, nt);
+    let mut text = m.prompt(&pool, &c.d);
+    let (mut rh, mut rw) = (0, 0);
+    if let Some(r) = get("ref") {
+        let r = crate::npy::load(Path::new(r))?;
+        let [1, CH, h, w] = r.shape[..] else { return Err(format!("ref: shape {:?}", r.shape)) };
+        if h % 2 + w % 2 > 0 { return Err("ref: its height and width must be even".into()); }
+        let (t, a, b) = m.reference(&pool, &r.d, h, w);
+        text.extend(t);
+        (rh, rw) = (a, b);
+        println!("picture to edit: {} tokens", rh * rw);
+    }
+    let mut w = Work::new(text.len() / D, rh, rw, gh, gw, nt);
     println!("prompt: {} tokens in {:.2} s", text.len() / D, t.elapsed().as_secs_f64());
     let mut x = x.d;
     let t0 = Instant::now();
