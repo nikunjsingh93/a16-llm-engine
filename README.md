@@ -235,6 +235,8 @@ One 66-token prompt, square pictures:
 | 1024 x 1024, `a16 ideogram --fast` | 11 s | 1 min 41 s |
 | 1024 x 1024, `a16 ideogram`, faster decoding and products (2026-12-15) | 9.6 s | 1 min 51 s (8 steps, prompt to picture) |
 | 1024 x 1024, `a16 ideogram --fast`, the same (2026-12-15) | 10 s | 40 to 42 s (prompt read before) |
+| 2048 x 1536, `a16 ideogram` (2026-12-16) | 57 s | about 9 min 30 s (8 steps) |
+| 2048 x 1536, `a16 ideogram --fast` (2026-12-16) | about 56 s | 4 min |
 
 The whole-picture times above decoded in about 70 s at 1024; with direct convolution (`conv_direct_mode = "on"` on `load_vae`)
 it takes 19 s, the same pixels to within 1 in 255. Decoding in tiles took 48 s but changed the colours.
@@ -243,7 +245,7 @@ The pictures look like `sd-cli`'s.
 To edit a picture, give `a16 ideogram run` its latent as `ref=<npy>` (`vae_to_dit_latents(vae, vae_encode(vae, photo, ...,
 posterior = "mode"))` in sd-cli, at the new picture's size) and say the change in the prompt, e.g. "Replace the white bus on the
 right with a yellow taxi. Keep everything else the same." Vaguer prompts were copied unchanged. The photo adds a quarter as many
-tokens as the picture has: 8 steps at 1024 x 768 took 1 min 55 s in all. The add-on is less sure of lettering at 512; at 1024 its lettering was good. 2048 has not been run.
+tokens as the picture has: 8 steps at 1024 x 768 took 1 min 55 s in all. The add-on is less sure of lettering at 512; at 1024 its lettering was good. At 2048 x 1536 the add-on misspelt a sign that 8 steps got right; decode that size in tiles of 1024 px (whole, `sd-cli` fails on the Adreno).
 
 ## Tests
 

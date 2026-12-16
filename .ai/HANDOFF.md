@@ -2,7 +2,7 @@
 
 ## Last Updated
 
-Date: 2026-12-15
+Date: 2026-12-16
 Agent: Claude Code (Opus 5.5)
 
 ## Current State
@@ -18,6 +18,11 @@ The version for Linux laptops with a 4 GB NVIDIA card is in `main` too (merged 2
 service `a16`, in place of a llama.cpp launcher (`models-launcher`, disabled), with its settings in a file outside the repository.
 
 ## Recently Completed
+
+- 2026-12-16: Ideogram run at 2048 x 1536 for the first time, no code changed: 57 s a step (attention 33 of it), 8 steps in 7 min 35 s, the
+  picture right and its lettering too; with the add-on 2 steps in about 112 s, a sign misspelt. Decoding: `sd-cli` in tiles of 1024 px, 111 s.
+  Local Image Studio now uses a16 at every size. Idea: attention took 12.7 times as long as at 1024 for 3 times the tokens (9 would be
+  their square), so working through the keys in blocks that fit a cache may help.
 
 - 2026-12-15: release v0.1.0 with two zips. `a16-windows-arm64.zip` (the X2 build, `start.cmd`, `settings.txt`); tested unzipped
   with the model here. `a16-linux-x64.zip`, built on the server from main with `-Ctarget-cpu=x86-64-v3` (no AVX-512 in it; needs
@@ -69,7 +74,7 @@ service `a16`, in place of a llama.cpp launcher (`models-launcher`, disabled), w
   odd token count. Checked: `a16 ideogram` gives the same bits as the separate program (3 steps, and 2 with the add-on); a16's tower
   (color.jpg, gray.jpg) and the 600 rows of `p600` logits are the same bits as before; `cargo test --release` (8) and `a16 pool` pass;
   `accuracy.sh`: KL 0.0956 and 0.0859, top-1 522 and 530, the same bits for 1, 3 and 4 a pass, one hash for all draft settings (as recorded).
-  Image Studio (its own repository) calls `a16.exe ideogram run` up to 1024 px, with a Fast option (the add-on, 2 steps) and
+  Image Studio (its own repository) calls `a16.exe ideogram` (at first up to 1024 px, at every size since 2026-12-16), with a Fast option (the add-on, 2 steps) and
   8 steps by default; the owner wants a picture within about 3 minutes. Measured there at 1024: Fast 1 min 41 s, 12 steps 3 min 34 s
   (8 steps estimated at 2.7 min, not run). At 1024: one step agrees with sd-cli at cosine 0.9997. Not run: 2048.
   Next: why the products reach 4.8 TMAC/s here against a16's 7.2 (decoding is solved, see above).

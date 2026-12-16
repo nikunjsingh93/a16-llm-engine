@@ -94,7 +94,7 @@ every group of vectors (`neon_16x16z`): the same products in the same order, the
 tabs), answering `done` or `error: ...`; it ends at the input's end or after `idle` seconds without a job. Loading takes about 2 s
 (1.9 s with the add-on), which is what it saves; the outputs are the same bytes as `run`'s. At 1024 it holds about 15 GB.
 
-At 1024 x 1024 (4162 tokens): 10.2 s a step (attention 2.6 of it), one step agrees with sd-cli at cosine 0.9997; 2 steps with
+At 2048 x 1536 (12,320 tokens, 2026-12-16): 57 s a step, attention 33 of it. At 1024 x 1024 (4162 tokens): 10.2 s a step (attention 2.6 of it), one step agrees with sd-cli at cosine 0.9997; 2 steps with
 the add-on 22 s. sd-cli on the Adreno takes 94 s a step there. Decoding (sd-cli, GPU) takes about 70 s whole, 19 s with
 `conv_direct_mode = "on"` (pixels within 1 in 255, PSNR 69); tiled, 48 s but with shifted colours. Flash attention in the VAE: 71 s. sd-cli on the CPU: 239 s. Not run at 2048.
 
