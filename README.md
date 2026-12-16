@@ -212,15 +212,15 @@ format the browser reads.
 
 It answers this computer only (the Linux launcher can let others in, with a key), one reply at a time (others wait).
 
-## Pictures with Ideogram 4.6 dev
+## Pictures with Ideogram 4.6 dev and Z-Image-Turbo
 
-On the Zenbook, a16 also runs the image transformer of Ideogram 4.6 dev (Q4_K_M GGUF), the slow part
-of making a picture. [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp)'s `sd-cli` still reads the prompt (about 3 s)
+On the Zenbook, a16 also runs the image transformers of Ideogram 4.6 dev (Q4_K_M GGUF) and Z-Image-Turbo (Q4_K), the slow part
+of making a picture (`a16 draw`, formerly `a16 ideogram`, which still works; the model file says which it is). [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp)'s `sd-cli` still reads the prompt (about 3 s)
 and decodes the picture (about 5 s at 512, 19 s at 1024); `scripts/ideogram-draw.py` joins the three:
 
     python scripts/ideogram-draw.py <folder with engine/sd-cli.exe, weights/ and loras/> "a prompt" out.png [--steps 12] [--seed 42] [--fast]
 
-An app making several pictures can keep the model loaded with `a16 ideogram serve model=<gguf> [lora=...] [idle=120]` and send
+An app making several pictures can keep the model loaded with `a16 draw serve model=<gguf> [lora=...] [idle=120]` and send
 it jobs on its input, a line each with tab-separated `cond= start= sigmas= out= [ref=]`; it answers `done` or `error: ...`.
 
 One 66-token prompt, square pictures:
@@ -235,17 +235,31 @@ One 66-token prompt, square pictures:
 | 1024 x 1024, `a16 ideogram --fast` | 11 s | 1 min 41 s |
 | 1024 x 1024, `a16 ideogram`, faster decoding and products (2026-12-15) | 9.6 s | 1 min 51 s (8 steps, prompt to picture) |
 | 1024 x 1024, `a16 ideogram --fast`, the same (2026-12-15) | 10 s | 40 to 42 s (prompt read before) |
-| 2048 x 1536, `a16 ideogram` (2026-12-16) | 57 s | about 9 min 30 s (8 steps) |
-| 2048 x 1536, `a16 ideogram --fast` (2026-12-16) | about 56 s | 4 min |
+| 2048 x 1536 (2026-12-16) | 45 s (57 s that morning) | about 7 min 30 s (8 steps, calculated) |
+| 2048 x 1536 edit of a photo with the add-on (2026-12-16) | 65 s | 4 min 18 s |
 
-The whole-picture times above decoded in about 70 s at 1024; with direct convolution (`conv_direct_mode = "on"` on `load_vae`)
+Z-Image-Turbo, 6 steps:
+
+| | a step | whole picture |
+|---|---|---|
+| 512 x 512, `sd-cli` on the Adreno | about 7 s | 48 s |
+| 512 x 512, `a16 draw` | 1.5 s | about 20 s (calculated) |
+| 1024 x 1024, `sd-cli` on the Adreno | 31 s | about 4 min 25 s |
+| 1024 x 1024, `a16 draw` | 7.1 to 7.5 s, up to 9 | 1 min 17 s |
+| 2048 x 1536, `a16 draw` | 39 s | about 6 min (calculated) |
+
+**LoRA files** (plain LoRA in safetensors, for either model) are worked into the weights while loading: `lora=<file> strength=0.8`,
+as many as wanted. The names of diffusers, ComfyUI, ai-toolkit and kohya are understood; a file for another model, or a LoKr, LoHa or
+DoRA file, is refused.
+
+The whole-picture times of Ideogram above decoded in about 70 s at 1024; with direct convolution (`conv_direct_mode = "on"` on `load_vae`)
 it takes 19 s, the same pixels to within 1 in 255. Decoding in tiles took 48 s but changed the colours.
 The pictures look like `sd-cli`'s.
 
 To edit a picture, give `a16 ideogram run` its latent as `ref=<npy>` (`vae_to_dit_latents(vae, vae_encode(vae, photo, ...,
 posterior = "mode"))` in sd-cli, at the new picture's size) and say the change in the prompt, e.g. "Replace the white bus on the
 right with a yellow taxi. Keep everything else the same." Vaguer prompts were copied unchanged. The photo adds a quarter as many
-tokens as the picture has: 8 steps at 1024 x 768 took 1 min 55 s in all. The add-on is less sure of lettering at 512; at 1024 its lettering was good. At 2048 x 1536 the add-on misspelt a sign that 8 steps got right; decode that size in tiles of 1024 px (whole, `sd-cli` fails on the Adreno).
+tokens as the picture has: 8 steps at 1024 x 768 took 1 min 55 s in all. The add-on is less sure of lettering at 512; at 1024 its lettering was good. At 2048 x 1536 the add-on misspelt a sign that 8 steps got right; decode that size in tiles of about 768 px with an overlap of 0.125 (whole, `sd-cli` fails on the Adreno).
 
 ## Tests
 

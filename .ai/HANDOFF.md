@@ -19,6 +19,13 @@ service `a16`, in place of a llama.cpp launcher (`models-launcher`, disabled), w
 
 ## Recently Completed
 
+- 2026-12-16, later: **Z-Image-Turbo's image transformer** in a16 (asked for), 4 times as fast as `sd-cli` on the GPU: 7.5 s a step at 1024
+  against 31. Ideogram's code was split: `dit.rs` (shared blocks), `ideogram.rs`, `zimage.rs`, `draw.rs` (the command `a16 draw`; `a16 ideogram`
+  still works), `lora.rs` (any number of LoRA files, with strengths). Attention goes through the keys by parts: 2K steps 20 % faster. Checked:
+  Ideogram's bits as before at 512 (plain, add-on, two planes, `ref=`, 2 steps each); at 1024 the bits differ now, its accuracy
+  does not (PROJECT.md); Z-Image against sd-cli; `cargo test --release` (8); the x86-64 build compiles. `accuracy.sh` was not run: the language
+  model's kernels were not touched (`gguf::row` only learned f32 and bf16). The v0.1.0 zips do not have this.
+
 - 2026-12-16: Ideogram run at 2048 x 1536 for the first time, no code changed: 57 s a step (attention 33 of it), 8 steps in 7 min 35 s, the
   picture right and its lettering too; with the add-on 2 steps in about 112 s, a sign misspelt. Decoding: `sd-cli` in tiles of 1024 px, 111 s.
   Local Image Studio now uses a16 at every size. Idea: attention took 12.7 times as long as at 1024 for 3 times the tokens (9 would be

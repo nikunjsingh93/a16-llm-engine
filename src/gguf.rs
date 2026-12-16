@@ -119,6 +119,8 @@ fn h(b: &[u8], i: usize) -> f32 { f16(u16::from_le_bytes([b[i], b[i + 1]])) }
 /// Dequantizes one row (Q8_0 or Q5_0).
 pub fn row(ty: u32, d: &[u8], o: &mut [f32]) {
     match ty {
+        0 => for (b, o) in d.chunks_exact(4).zip(o) { *o = f32::from_le_bytes(b.try_into().unwrap()); },
+        30 => for (b, o) in d.chunks_exact(2).zip(o) { *o = f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16); },
         8 => for (b, o) in d.chunks_exact(34).zip(o.chunks_exact_mut(32)) {
             let s = h(b, 0);
             for i in 0..32 { o[i] = b[2 + i] as i8 as f32 * s; }

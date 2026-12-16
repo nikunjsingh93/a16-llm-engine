@@ -2,6 +2,10 @@
 mod attn;
 mod chat;
 mod delta;
+#[cfg(target_arch = "aarch64")]
+mod dit;
+#[cfg(target_arch = "aarch64")]
+mod draw;
 mod gate;
 mod gguf;
 #[cfg(gpu)]
@@ -14,6 +18,8 @@ mod ideogram;
 mod json;
 mod kern;
 mod load;
+#[cfg(target_arch = "aarch64")]
+mod lora;
 mod model;
 #[cfg(target_arch = "aarch64")]
 mod npy;
@@ -28,6 +34,8 @@ mod sys;
 mod tok;
 mod uniflags;
 mod vision;
+#[cfg(target_arch = "aarch64")]
+mod zimage;
 use load::{Model, VOCAB};
 use model::*;
 use std::time::Instant;
@@ -225,8 +233,8 @@ fn gate() {
 }
 fn main() {
     #[cfg(target_arch = "aarch64")]
-    if std::env::args().nth(1).as_deref() == Some("ideogram") {
-        return ideogram::cli();
+    if matches!(std::env::args().nth(1).as_deref(), Some("draw" | "ideogram")) {
+        return draw::cli();
     }
     if std::env::args().nth(1).as_deref() == Some("kern") {
         return kbench();

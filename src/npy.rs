@@ -1,4 +1,4 @@
-//! Reads and writes .npy files of f32, and the safetensors file of an add-on (LoRA), for the image transformer.
+//! Reads and writes .npy files of f32, for the image transformers.
 use std::path::Path;
 
 pub struct Arr { pub shape: Vec<usize>, pub d: Vec<f32> }
@@ -27,33 +27,4 @@ pub fn save(p: &Path, shape: &[usize], d: &[f32]) -> Result<(), String> {
     b.extend(h.as_bytes());
     for x in d { b.extend(x.to_le_bytes()); }
     std::fs::write(p, b).map_err(|e| format!("cannot write {}: {e}", p.display()))
-}
-
-/// An add-on's tensors (BF16 or F32), by name.
-pub struct Lora { b: Vec<u8>, at: std::collections::HashMap<String, (bool, usize, usize)> }
-impl Lora {
-    pub fn open(p: &Path) -> Result<Lora, String> {
-        let b = std::fs::read(p).map_err(|e| format!("cannot read {}: {e}", p.display()))?;
-        let bad = |w: &str| format!("{}: {w}", p.display());
-        let n = 8 + u64::from_le_bytes(b.get(..8).ok_or_else(|| bad("too short"))?.try_into().unwrap()) as usize;
-        let h = std::str::from_utf8(b.get(8..n).ok_or_else(|| bad("broken header"))?).map_err(|_| bad("broken header"))?;
-        let mut at = std::collections::HashMap::new();
-        // entries look like "name":{"dtype":"BF16","shape":[32,4608],"data_offsets":[0,294912]}
-        for e in h.split("\"dtype\":\"").skip(1).zip(h.split("\"dtype\":\"")) {
-            let name = e.1.rsplit('"').nth(1).unwrap_or("").to_string();
-            let wide = match e.0.split('"').next() { Some("BF16") => false, Some("F32") => true, t => return Err(bad(&format!("type {t:?}"))) };
-            let o = e.0.split("\"data_offsets\":[").nth(1).and_then(|s| s.split(']').next()).ok_or_else(|| bad("broken header"))?;
-            let o: Vec<usize> = o.split(',').filter_map(|x| x.trim().parse().ok()).collect();
-            if o.len() != 2 || o[0] > o[1] || n + o[1] > b.len() { return Err(bad("broken offsets")); }
-            at.insert(name, (wide, n + o[0], n + o[1]));
-        }
-        Ok(Lora { b, at })
-    }
-    pub fn len(&self) -> usize { self.at.len() }
-    pub fn get(&self, name: &str) -> Option<Vec<f32>> {
-        let &(wide, a, z) = self.at.get(name)?;
-        let d = &self.b[a..z];
-        Some(if wide { d.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect() }
-            else { d.chunks_exact(2).map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)).collect() })
-    }
 }

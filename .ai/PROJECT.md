@@ -7,7 +7,7 @@ Lasting knowledge. What is going on right now is in [HANDOFF.md](HANDOFF.md).
 An inference engine for Qwen4-35B-A3B (Q4 GGUF) on an ASUS Zenbook A16, written from scratch to be as fast as possible there.
 It has a local server with a chat page and an OpenAI-style API. Since 2026-12-13 it also runs on an x86-64 Linux server (Ryzen 5 6600H, AVX2),
 and since 2026-12-14 on Linux laptops with a 4 GB NVIDIA card (ThinkPad P1, 16 GB). On the server the processor's built-in graphics (Radeon, through
-Vulkan) helps reading. Since 2026-12-14 it also runs the image transformer of Ideogram 4.6 dev on the Zenbook (`a16 ideogram`, below).
+Vulkan) helps reading. Since 2026-12-14 it also runs the image transformer of Ideogram 4.6 dev on the Zenbook, and since 2026-12-16 Z-Image-Turbo's (`a16 draw`, below).
 
 ## Technology Stack
 
@@ -29,7 +29,9 @@ Vulkan) helps reading. Since 2026-12-14 it also runs the image transformer of Id
 | `src/delta.rs`, `attn.rs` | DeltaNet in blocks of 16 tokens; attention kernels |
 | `src/kern.rs` | weight layouts, matrix kernels (SME, SMMLA, SDOT), rounding to int8 |
 | `src/vision.rs`, `image.rs` | the vision tower; JPEG and PNG decoding, resizing, base64 |
-| `src/ideogram.rs`, `npy.rs` | Ideogram 4.6 dev's image transformer (`a16 ideogram run`, `cmp`); .npy files and the add-on's safetensors |
+| `src/dit.rs` | the blocks both image transformers share: products, attention, norms, working memory |
+| `src/ideogram.rs`, `zimage.rs` | what goes in and comes out of each: Ideogram 4.6 dev, Z-Image-Turbo |
+| `src/draw.rs`, `lora.rs`, `npy.rs` | the command (`a16 draw run`, `serve`, `cmp`); add-ons (LoRA); .npy files |
 | `scripts/ideogram-draw.py`, `ideogram-check.py` | a picture from a prompt (with stable-diffusion.cpp's `sd-cli`); the transformer in plain numpy |
 | `src/load.rs`, `gguf.rs` | weights into this engine's layout; the GGUF reader |
 | `src/pool.rs`, `sys.rs`, `linux.rs` | pinned threads and barriers; Windows calls; the same for Linux |
@@ -50,14 +52,14 @@ Vulkan) helps reading. Since 2026-12-14 it also runs the image transformer of Id
 before each block (hyper-connections), vocabulary 248,320. Every fourth layer is sparse attention, the rest Gated DeltaNet. Each
 layer has 256 experts, 8 used a token, and a shared one. An n-gram table lookup joins at layer 1.
 
-**Local Image Studio**, the owner's image app that uses `a16 ideogram`, is in its own public repository,
+**Local Image Studio**, the owner's image app that uses `a16 draw`, is in its own public repository,
 `nikunjsingh93/local-image-studio` (since 2026-12-15): `studio.py` (the server, its sd-cli scripts), `assets/` (the page, the
 editor and brush), and since 2026-12-15 a desktop app (Tauri, in its `desktop/`) that shows the page in its own window and is
 installed into a folder of its own; the older browser launcher (`Launcher.cs`) still works. Models, `sd-cli` and `a16.exe` are not
 in that repository; since 2026-12-15 the app carries its engines in its own `engines` folder and in its release zip, so a new a16
 build is copied there (the studio's `desktop/package.ps1 -Engines`). The studio uses a16 only on processors with SME, since
 this build (`target-cpu=native` on an X2) uses SME and SVE unconditionally. `scripts/ideogram-draw.py` still expects a folder with
-`engine/sd-cli.exe`, `weights/` and `loras/`: on the owner's laptop that layout is gone, so make one (links or copies) to use it. It keeps a16 loaded with `a16 ideogram serve`
+`engine/sd-cli.exe`, `weights/` and `loras/`: on the owner's laptop that layout is gone, so make one (links or copies) to use it. It keeps a16 loaded with `a16 draw serve`
 (`run_kept` in `studio.py`), so a change to serve's or run's settings, or to their `ready`, `step n/m`, `done` and `error:` lines,
 must be matched there. Keep its details out of this public repository.
 
@@ -75,6 +77,27 @@ n + x) with n the prompt's length. One step at 512 agrees with sd-cli's `predict
 photo: 0.39; the channels in the other order: 0.48). The text encoder takes no picture for this family. Without `ref=` the bits are
 the same as before.
 
+**Z-Image-Turbo** (asked for on 2026-12-16; ARM only). `sd-cli` reads the prompt (Qwen3 4B, under 1 s), makes the noise and the sigmas
+(`discrete`) and decodes. Width 3840, 30 heads of 128, MLP 10240, the same block as Ideogram's. Tokens are 2 x 2 latent cells (16 channels,
+channel fastest), prompt first; both parts are filled to 32 tokens with learned padding. Two blocks refine the prompt alone (no time, so once a
+picture), two the picture alone, then 30 over both. Time goes in as 1000 (1 - sigma), straight into each block's adaLN (no silu before it;
+the last layer has one). Rope: neighbouring channels are turned, theta 256, axes 32/48/48; prompt token i at (i + 1, 0, 0), the picture at
+(prompt + 1, y, x), padding of the picture at 0. Queries' and keys' norm adds 1e-6, not 1e-5. 3840 is no multiple of `SEG` (512), so
+products take 4096 columns, the last 256 zeros. One step at 512, relative difference: `exact=1` against sd-cli's GPU 0.015, int8
+0.046, two planes 0.020; sd-cli's GPU against its CPU 0.033. Six steps: the pictures look alike, int8 as good as two planes (2.67 s a step
+against 1.47).
+
+**Attention by parts** (2026-12-16): the keys are taken in parts of at most 40 x 32 tokens, four groups of 32 queries at once, each part
+with its own softmax, joined by `add` (dit.rs). Up to 1280 tokens there is one part and the bits are as before. At 2048 x 1536 Z-Image's
+attention went from 28.4 to 20.4 s a step, Ideogram's from 33 to 24; at 1024 no difference. It now grows with the square of the tokens.
+Ideogram at 1024, two planes, against `exact=1`: 0.0128 before and after. Parts of 32 to 64 and 2 to 8 groups: the same speed.
+
+**Add-ons** (`lora.rs`): names are compared without the trainer's prefix, in small letters, `_` for `.`; to_q, to_k and to_v go to rows of the
+one qkv matrix; scale = strength x alpha / rank. They also apply to the adaLN and (Z-Image) the embedding matrices. Checked at 512 with made-up
+files: the change to one step agrees with sd-cli's at cosine 0.98 (diffusers names, all matrices) and 0.96 (qkv as one); kohya names with
+alpha give the same bytes as the same weights under diffusers names (sd-cli skips kohya's split q, k, v for this model). Not tried with a
+real downloaded LoRA for Z-Image.
+
 Ideogram reference (512 x 512, 66 prompt tokens, seed 42; files in no commit): one step agrees with stable-diffusion.cpp at cosine 0.9996
 (its own GPU and CPU runs: 0.9998). After 12 steps, relative difference from `exact=1`: int8 0.34, two planes 0.28, stable-diffusion.cpp
 0.22; the pictures look alike. Speed: 2.3 to 2.7 s a step (sd-cli on the Adreno: 7.5 s); SME alone 3.3 TMAC/s, NEON 3.6, together 4.2,
@@ -90,11 +113,11 @@ NEON in strips now puts its 32-row strip of one segment in SMMLA's order once (`
 every group of vectors (`neon_16x16z`): the same products in the same order, the products 4 to 5 % faster at 1024 (6.53 against
 6.83 s a step), without the second copy of the weights (about 9 GB) that doing it at load would take.
 
-`a16 ideogram serve model= [lora=] [idle=s]` keeps the model loaded and takes jobs on its input (a line each, settings apart by
+`a16 draw serve model= [lora= [strength=]]... [idle=s]` keeps the model loaded and takes jobs on its input (a line each, settings apart by
 tabs), answering `done` or `error: ...`; it ends at the input's end or after `idle` seconds without a job. Loading takes about 2 s
 (1.9 s with the add-on), which is what it saves; the outputs are the same bytes as `run`'s. At 1024 it holds about 15 GB.
 
-At 2048 x 1536 (12,320 tokens, 2026-12-16): 57 s a step, attention 33 of it. At 1024 x 1024 (4162 tokens): 10.2 s a step (attention 2.6 of it), one step agrees with sd-cli at cosine 0.9997; 2 steps with
+At 2048 x 1536 (12,320 tokens, 2026-12-16): 45 s a step, attention 24 of it (57 and 33 before it went by parts). At 1024 x 1024 (4162 tokens): 10.2 s a step (attention 2.6 of it), one step agrees with sd-cli at cosine 0.9997; 2 steps with
 the add-on 22 s. sd-cli on the Adreno takes 94 s a step there. Decoding (sd-cli, GPU) takes about 70 s whole, 19 s with
 `conv_direct_mode = "on"` (pixels within 1 in 255, PSNR 69); tiled, 48 s but with shifted colours. Flash attention in the VAE: 71 s. sd-cli on the CPU: 239 s. Not run at 2048.
 
