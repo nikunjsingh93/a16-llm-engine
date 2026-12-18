@@ -2,7 +2,7 @@
 
 ## Last Updated
 
-Date: 2026-12-16
+Date: 2026-12-18
 Agent: Claude Code (Opus 5.5)
 
 ## Current State
@@ -18,6 +18,13 @@ The version for Linux laptops with a 4 GB NVIDIA card is in `main` too (merged 2
 service `a16`, in place of a llama.cpp launcher (`models-launcher`, disabled), with its settings in a file outside the repository.
 
 ## Recently Completed
+
+- 2026-12-18: **the second NVIDIA laptop** (Dell Precision 5550: i9-10885H, Quadro T2000 Max-Q 4 GB, 32 GB, Ubuntu 26.04, glibc 2.43),
+  with the v0.1.0 Linux zip unchanged and NVIDIA's `nvidia-driver-595-open` (nouveau before it). Model copied from the P1 (sha256 the same),
+  no `.experts`: the first start wrote it, loaded in 58 s, all 22.5 GB of experts in memory. `accuracy.sh` (references copied from the P1):
+  KL 0.0886 / 0.0822, top-1 519 / 515, the same bits, one hash `ff508a103fb5cf10` for drafts 0, 1, 3, 21–24 tok/s, the same as the P1.
+  Through the server with `settings-nvidia.txt` as it is: only 7–12 tok/s writing, because the processor sits at 87–92 °C and `heat = 94`
+  makes the engine rest. With `heat=0`: 27–30 tok/s writing, 216 tok/s reading a 5.4k prompt (P1: 320–355). Nothing changed in the code.
 
 - 2026-12-16, later: **Z-Image-Turbo's image transformer** in a16 (asked for), 4 times as fast as `sd-cli` on the GPU: 7.5 s a step at 1024
   against 31. Ideogram's code was split: `dit.rs` (shared blocks), `ideogram.rs`, `zimage.rs`, `draw.rs` (the command `a16 draw`; `a16 ideogram`
@@ -245,8 +252,8 @@ Earlier in the same session, with the same engine code:
 
 ## Next Steps
 
-- The NVIDIA version: try the second laptop (same card, 32 GB): build, `./start.sh`, `accuracy.sh`, then speed and heat. Nothing should need a change.
-  On the P1 the owner made the lower clock permanent. It runs the v0.1.0 zip's build (checked with `accuracy.sh`, 2026-12-15).
+- The NVIDIA version on the second laptop (done 2026-12-18, above): if the owner wants, a lower clock (`max_perf_pct`) there instead of
+  `heat=0`, and compare speed and temperature; a picture through the server there was not tried. On the P1 the owner made the lower clock permanent. It runs the v0.1.0 zip's build (checked with `accuracy.sh`, 2026-12-15).
 0. On the server: a chat that fills 64k (53k left 2.4 GB free), and, only if the owner wants it, a higher `ttm.pages_limit` (FINDINGS, ideas).
 1. Other quantizations only if the owner wants them. Unsloth's UD-Q4_K_M (the original weights, 35.2 GB, 4.99 bits a weight against
    5.47 here) needs IQ4_NL for the n-gram table, IQ4_XS experts, and Q5_K and BF16 dense tensors.
