@@ -19,12 +19,39 @@ service `a16`, in place of a llama.cpp launcher (`models-launcher`, disabled), w
 
 ## Recently Completed
 
+- 2026-12-18: **`page = off`** for the launcher (asked for: the owner reaches all three Linux machines from the internet through a reverse proxy,
+  and `/` showed the chat page to anyone). With it, `/` and `/index.html` answer 404 for everyone; `/health`, the API and its keys are as before.
+  Default on, so nothing else changes. Files: `src/gate.rs` (`Conf::page`, the route, the test `no_page`), `src/main.rs` (the setting, kept from
+  the engine's command line), `settings-linux.txt`, `settings-nvidia.txt` (described, commented out).
+  Built on the server from `5ce9437` plus this change with `-Ctarget-cpu=x86-64-v3`, stripped; `cargo test --release -- gate:: settings`
+  there: 3 pass (the whole suite was not run; no kernel or forward-pass code changed). Installed as the launcher's `a16` on the server, the P1 and
+  the Dell (the one before kept beside it as `a16.before-page`), `page = off` added to each machine's own settings file, services restarted while
+  no model was loaded. Checked from the Windows PC on all three: `/` 404, `/health` 200, `/v1/models` 401 without the key, 200 with it. Not
+  checked: through the owner's proxy, a chat (the model was not loaded), the Windows build. The Linux zip of v0.1.0 does not have it.
+
+- 2026-12-18: **the second NVIDIA laptop (Dell, Quadro T2000 4 GB, 32 GB) is open to the network**, like the P1. It already ran the v0.1.0 Linux zip's
+  build as the user service `a16` (lingering) on port 8190, 96k context, from a zip folder under `~/Documents`. Changed there only: a settings file of its own,
+  `~/a16-settings.txt` (the zip's NVIDIA settings with `host = 0.0.0.0` and `key = ~/a16-key`, the key file 600), named by `A16_SETTINGS` in the unit. No code
+  changed. Checked from the Windows PC: `/health` 200, no key and a wrong key 401, the right key: `/v1/models` and a short chat (model loaded on request,
+  answer in 12 s). `accuracy.sh` and speed there: the next entry. Its context was later set to 128k (not filled). Its desktop launcher (`a16-launch.sh`) only follows the service's log.
+
 - 2026-12-18: **the second NVIDIA laptop** (Dell Precision 5550: i9-10885H, Quadro T2000 Max-Q 4 GB, 32 GB, Ubuntu 26.04, glibc 2.43),
   with the v0.1.0 Linux zip unchanged and NVIDIA's `nvidia-driver-595-open` (nouveau before it). Model copied from the P1 (sha256 the same),
   no `.experts`: the first start wrote it, loaded in 58 s, all 22.5 GB of experts in memory. `accuracy.sh` (references copied from the P1):
   KL 0.0886 / 0.0822, top-1 519 / 515, the same bits, one hash `ff508a103fb5cf10` for drafts 0, 1, 3, 21–24 tok/s, the same as the P1.
   Through the server with `settings-nvidia.txt` as it is: only 7–12 tok/s writing, because the processor sits at 87–92 °C and `heat = 94`
   makes the engine rest. With `heat=0`: 27–30 tok/s writing, 216 tok/s reading a 5.4k prompt (P1: 320–355). Nothing changed in the code.
+
+- 2026-12-17: **does drawing a chat reply slow the engine?** A test for a possible front-end paper; no engine code changed. The test and its data are in a project of their own, `streaming-ui-paper` beside this repository: an
+  Electron window with JoltDesk's own drawing functions (its `ab29f5d`), fed by `a16 serve` (build of 2026-12-16, port 8191, ctx=32k, drafts=3). 81 runs of 800 tokens, 9 rounds in
+  rotated order, on AC, the same text every run. Writing: 62 to 63 tok/s with nothing drawn; plain text -1.7 %; only the unfinished part redrawn -1.5 %; everything
+  redrawn (JoltDesk today) -3.0 % at 8k tokens on screen, -2.8 % at 16k. Two equal conditions differed by 0.4 %. A redraw takes 15 ms at 8k and 25 ms at 16k, against 1.4 ms
+  for the unfinished part at 8k. With the engine idle: no clear difference at 8k, 10 % faster at 16k. Not measured: reading, battery, other chat apps. The moved test was not run again.
+
+- 2026-12-16, evening: research for a paper on arXiv, no code changed and nothing run: [docs/PAPER-PLAN.md](../docs/PAPER-PLAN.md) (not committed). Others ran this model on
+  this chip first (6 and 7 December), so the claim is speed and method, not being first. Found on the way: AtomicChat's file of the original weights (AD-Q4_K_M) has the
+  output layer and 17 of the draft block's tensors in Q4_K, which `gguf::row` can't read; all results so far are with the uncensored variant. ToRc's "0 of 0 drafts" in
+  `results` only means that it does not report the count. Next, if the owner wants the paper: Q4_K in `gguf::row` and `tools/exact`, then the plan's experiments 1 to 3.
 
 - 2026-12-16, later: **Z-Image-Turbo's image transformer** in a16 (asked for), 4 times as fast as `sd-cli` on the GPU: 7.5 s a step at 1024
   against 31. Ideogram's code was split: `dit.rs` (shared blocks), `ideogram.rs`, `zimage.rs`, `draw.rs` (the command `a16 draw`; `a16 ideogram`

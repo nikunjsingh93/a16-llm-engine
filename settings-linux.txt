@@ -12,6 +12,10 @@ port = 8190
 host = 127.0.0.1
 # key = /home/me/a16-key
 
+# The chat page at http://<address>:<port>/: remove the # from the next line to turn it off (for a server reached from the
+# internet, through a proxy for example). The API under /v1 and /health still answer.
+# page = off
+
 # Seconds without a request until the model leaves memory (it loads again by itself, in about 20 s). 0: never.
 idle = 600
 

@@ -15,6 +15,8 @@ pub struct Conf {
     pub port: u16,
     /// any of these opens it; none: no key is asked for
     pub keys: Vec<String>,
+    /// whether / shows the chat page (off: only the API and /health answer)
+    pub page: bool,
     /// unload after this long without a request; zero: never
     pub idle: Duration,
     /// what /v1/models says
@@ -128,7 +130,8 @@ pub fn run(c: Conf) {
     });
     let mins = c.idle.as_secs_f64() / 60.0;
     let after = if mins > 0.0 { format!("unloads after {mins:.1} minutes without a request") } else { "stays loaded".into() };
-    println!("ready: http://{}:{} (chat page; API under /v1); the model loads with the first request and {after}", c.host, c.port);
+    let page = if c.page { "chat page; " } else { "no chat page; " };
+    println!("ready: http://{}:{} ({page}API under /v1); the model loads with the first request and {after}", c.host, c.port);
     let g = Arc::new(Gate { c, kid: Mutex::new(None), busy: AtomicUsize::new(0), last: Mutex::new(Instant::now()) });
     let h = g.clone();
     std::thread::spawn(move || {
@@ -204,7 +207,8 @@ fn conn(g: &Gate, mut w: TcpStream) -> std::io::Result<()> {
         ("OPTIONS", _) => {
             return write!(w, "HTTP/1.1 204 No Content\r\n{CORS}Access-Control-Allow-Methods: GET, POST\r\nAccess-Control-Allow-Headers: {}\r\nAccess-Control-Max-Age: 86400\r\nConnection: close\r\n\r\n", get("access-control-request-headers").unwrap_or("*"));
         }
-        ("GET", "/" | "/index.html") => return send(&mut w, "200 OK", "text/html; charset=utf-8", include_bytes!("page.html")),
+        ("GET", "/" | "/index.html") if g.c.page => return send(&mut w, "200 OK", "text/html; charset=utf-8", include_bytes!("page.html")),
+        ("GET", "/" | "/index.html") => return fail(&mut w, "404 Not Found", "not found"),
         ("GET", "/health" | "/v1/health") => return send(&mut w, "200 OK", "application/json", b"{\"status\":\"ok\"}"),
         _ => {}
     }
@@ -291,7 +295,7 @@ mod tests {
     fn doors() {
         let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = l.local_addr().unwrap().port();
-        let c = Conf { host: "127.0.0.1".into(), port, keys: vec!["abc".into()], idle: Duration::ZERO, models: "{\"object\":\"model\"}".into(), args: vec![] };
+        let c = Conf { host: "127.0.0.1".into(), port, keys: vec!["abc".into()], page: true, idle: Duration::ZERO, models: "{\"object\":\"model\"}".into(), args: vec![] };
         let g = Arc::new(Gate { c, kid: Mutex::new(None), busy: AtomicUsize::new(0), last: Mutex::new(Instant::now()) });
         std::thread::spawn(move || for s in l.incoming().flatten() { let _ = conn(&g, s); });
         let is = |t: &str, code: &str| {
@@ -312,5 +316,22 @@ mod tests {
             is(&format!("POST /models/unload HTTP/1.1\r\n{k}\r\n"), "200");
             is(&format!("GET /etc/passwd HTTP/1.1\r\n{k}\r\n"), "404");
         }
+    }
+    /// page=off: / is not there, for anyone; the rest is as before.
+    #[test]
+    fn no_page() {
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = l.local_addr().unwrap().port();
+        let c = Conf { host: "127.0.0.1".into(), port, keys: vec!["abc".into()], page: false, idle: Duration::ZERO, models: "{\"object\":\"model\"}".into(), args: vec![] };
+        let g = Arc::new(Gate { c, kid: Mutex::new(None), busy: AtomicUsize::new(0), last: Mutex::new(Instant::now()) });
+        std::thread::spawn(move || for s in l.incoming().flatten() { let _ = conn(&g, s); });
+        let code = |t: &str| ask(port, t)[9..12].to_string();
+        for k in ["", "Authorization: Bearer abc\r\n"] {
+            assert_eq!(code(&format!("GET / HTTP/1.1\r\n{k}\r\n")), "404");
+            assert_eq!(code(&format!("GET /index.html HTTP/1.1\r\n{k}\r\n")), "404");
+        }
+        assert_eq!(code("GET /health HTTP/1.1\r\n\r\n"), "200");
+        assert_eq!(code("GET /v1/models HTTP/1.1\r\n\r\n"), "401");
+        assert_eq!(code("GET /v1/models HTTP/1.1\r\nAuthorization: Bearer abc\r\n\r\n"), "200");
     }
 }

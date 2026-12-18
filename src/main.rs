@@ -78,11 +78,11 @@ fn settings(text: &str) -> Result<Vec<(String, String)>, String> {
             "idle" => 0..=86400,
             "ram" => 0..=1024,
             "heat" => 0..=110,
-            "mmproj" | "host" | "key" | "card" => {
+            "mmproj" | "host" | "key" | "card" | "page" => {
                 o.push((k, v.to_string()));
                 continue;
             }
-            _ => return Err(bad("no such setting (ctx, port, mmproj, most, drafts, block, pt, dt, host, key, idle, card, ram, heat)")),
+            _ => return Err(bad("no such setting (ctx, port, mmproj, most, drafts, block, pt, dt, host, key, page, idle, card, ram, heat)")),
         };
         if !number(v).is_some_and(|n| within.contains(&n)) {
             return Err(bad(&format!("this takes a number from {} to {}", within.start(), within.end())));
@@ -220,12 +220,13 @@ fn gate() {
         v
     });
     let most = if eye_file(std::path::Path::new(&model)).is_some() { num("most", 1024).clamp(64, model::CELLS as usize) } else { 0 };
-    let mine = ["port=", "host=", "key=", "idle=", "follow="];
+    let mine = ["port=", "host=", "key=", "page=", "idle=", "follow="];
     let rest = std::env::args().skip(3).filter(|a| !mine.iter().any(|m| a.starts_with(m)));
     gate::run(gate::Conf {
         host: arg("host").unwrap_or("127.0.0.1".into()),
         port: num("port", 8190) as u16,
         keys,
+        page: arg("page").is_none_or(|v| !v.eq_ignore_ascii_case("off")),
         idle: std::time::Duration::from_secs(num("idle", 600) as u64),
         models: serve::models(num("ctx", 32768), most),
         args: ["serve".to_string(), model].into_iter().chain(rest).collect(),
