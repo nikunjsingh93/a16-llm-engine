@@ -189,7 +189,7 @@ impl Card {
                 // (less than a layer's experts and what the rest needs can't work)
                 let free = crate::sys::spare() as f64 / 1e9;
                 if free < 5.0 { eprintln!("{free:.1} GB of memory are free, and the model needs 5 more here: close another program that holds a lot (another model?) and try again"); std::process::exit(1); }
-                Cache::new(cu, &md.g.paths[0], md.layers.iter().chain([&md.mtp.ly]).map(|l| tab(&l.moe)).collect(), if room > 0 { room } else { crate::sys::spare().saturating_sub(2 << 30) })
+                Cache::new(Some(cu), &md.g.paths[0], md.layers.iter().chain([&md.mtp.ly]).map(|l| Some(tab(&l.moe))).collect(), if room > 0 { room } else { crate::sys::spare().saturating_sub(2 << 30) })
             },
         };
         (card.kv, card.cc) = (kv, cc);

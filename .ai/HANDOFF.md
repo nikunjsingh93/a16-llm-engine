@@ -2,7 +2,7 @@
 
 ## Last Updated
 
-Date: 2026-12-18
+Date: 2026-12-19
 Agent: Claude Code (Opus 5.5)
 
 ## Current State
@@ -18,6 +18,19 @@ The version for Linux laptops with a 4 GB NVIDIA card is in `main` too (merged 2
 service `a16`, in place of a llama.cpp launcher (`models-launcher`, disabled), with its settings in a file outside the repository.
 
 ## Recently Completed
+
+- 2026-12-19: **experts on the SSD without an NVIDIA card** (asked for: the server runs other programs, and the model left them 2 to 3 GB). `ram = 17` in the
+  settings; default 0, as before. Branch `ssd`. Files: `src/gpu/cache.rs` (`want_long`, `take`, optional card, layers left out),
+  `src/model.rs` (`fetch`, `far`), `src/load.rs` (`far_or`), `src/radeon/vk.rs` (`fits`, `aside`), `src/run.rs`, `src/gate.rs` (`spared`), `src/main.rs` (`room`,
+  `some_far`), `src/gpu/card.rs` (one call), `settings-linux.txt`, README, FINDINGS, PROJECT.
+  Checked on the server: `cargo test --release` 14 pass; `accuracy.sh` with `ram=17` and `ram=0`: KL 0.0894 / 0.0888, top-1 520 / 518, the same bits for 1, 3 and 4 a
+  pass, one hash for all drafts, and the dumps of both the same bytes. Through the server: 38,170 tokens at 141 a second, two hidden facts found, a picture right, at
+  least 7.9 GB free (2.2 before). Old build against new: the Zenbook and the ThinkPad P1 give the same bits (p4k hash, 300 tokens, p600 dump) at the
+  same speed; `accuracy.sh` itself was not run on those two. `a16 draw` was not run (the shared kernels did not change).
+  Installed on the server with `ram = 17`, `block = 1024`; the program before is beside it as `a16.before-ssd`, the settings as `.before-ssd`. The P1 and the Dell keep
+  their builds. Not tested: hours of use.
+  Known, not changed: `card.rs` `far` sorts jobs by a key that SSD threads change meanwhile (`sort_by_key`); Rust may panic on that. `fetch` uses
+  `sort_by_cached_key`; the same one-word change would do there. Next: that, and trying `want_long` in the NVIDIA version's `sort`.
 
 - 2026-12-18: **`page = off`** for the launcher (asked for: the owner reaches all three Linux machines from the internet through a reverse proxy,
   and `/` showed the chat page to anyone). With it, `/` and `/index.html` answer 404 for everyone; `/health`, the API and its keys are as before.

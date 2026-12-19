@@ -6,7 +6,7 @@ use crate::kern::{Kq, W8, segs};
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 unsafe extern "C" {
@@ -328,14 +328,22 @@ impl Vk {
 }
 /// Where a matrix's scales lie for the chip: behind its weights.
 pub fn scales(w: &W8) -> *mut f32 { w.p.wrapping_add(w.padded() * w.cols) as *mut f32 }
+/// While this is set, weights go to memory of the program's: the experts' file is being made of them, and they are freed.
+static ASIDE: AtomicBool = AtomicBool::new(false);
+pub fn aside(on: bool) { ASIDE.store(on, Relaxed); }
 /// Memory for a matrix, with room for its scales too.
-pub fn weights(rows: usize, cols: usize) -> Option<*mut i8> { Some(vk()?.alloc(rows * cols + rows * segs(cols) * 4)) }
+pub fn weights(rows: usize, cols: usize) -> Option<*mut i8> { if ASIDE.load(Relaxed) { return None; } Some(vk()?.alloc(rows * cols + rows * segs(cols) * 4)) }
 /// Memory for a layer's experts, with room for their scales, while the system lets the chip have so much. The others stay
 /// in memory of the program's.
 pub fn experts(bytes: usize, scales: usize) -> Option<*mut u8> {
-    let (v, n) = (vk()?, bytes + scales * 4);
+    let n = bytes + scales * 4;
+    if ASIDE.load(Relaxed) || !fits(&[n]) { None } else { Some(vk()?.alloc(n)) }
+}
+/// Whether there is memory for pieces of a layer's experts of these sizes.
+pub fn fits(n: &[usize]) -> bool {
+    let Some(v) = vk() else { return false };
     let has: usize = v.slabs.lock().unwrap().iter().map(|s| s.n).sum();
-    if has + n.max(SLAB) + DENSE > v.most { None } else { Some(v.alloc(n)) }
+    has + n.iter().map(|&n| n.max(SLAB)).sum::<usize>() + DENSE <= v.most
 }
 /// How much driver's memory the engine may take. Past the kernel's limit (often half of all memory, whatever size the chip
 /// claims) it moves that memory to the disk and back, and the whole machine stands still.

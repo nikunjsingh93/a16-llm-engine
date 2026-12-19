@@ -245,10 +245,15 @@ fn experts(g: &Gguf, l: usize) -> Ex {
     };
     Ex::K { gu: mk(&[ga, up]), down: mk(&[dn]) }
 }
-/// With a graphics card, the experts come from their own file.
+/// With a graphics card, the experts come from their own file; without one those of some layers do, where `ram` says that not all
+/// may be in memory. (A graphics chip beside the processor keeps its layers' whole, and the draft block's are few.)
 #[cfg(gpu)]
 fn far_or(l: usize, ex: impl Fn() -> Ex) -> Ex {
-    if crate::gpu::cuda::cu().is_some() { crate::model::card::far_experts(l) } else { ex() }
+    let near = || {
+        let z = crate::gpu::cache::parts(l);
+        l == L || !crate::some_far() || crate::radeon::vk::fits(&[NE * (z[0] + z[1]), NE * (z[2] + z[3])])
+    };
+    if crate::gpu::cuda::cu().is_none() && near() { ex() } else { crate::model::card::far_experts(l) }
 }
 #[cfg(not(gpu))]
 fn far_or(_: usize, ex: impl Fn() -> Ex) -> Ex {
@@ -316,8 +321,10 @@ impl Model {
             "this engine runs Qwen4-35B-A3B only"
         );
         #[cfg(gpu)]
-        if crate::gpu::cuda::cu().is_some() {
+        if crate::gpu::cuda::cu().is_some() || crate::some_far() {
+            crate::radeon::vk::aside(true);
             crate::gpu::cache::make(path, |l| experts(&g, l));
+            crate::radeon::vk::aside(false);
         }
         let layers = (0..L).map(|l| layer(&g, l)).collect();
         let nx = |s: &str| format!("blk.40.nextn.{s}.weight");

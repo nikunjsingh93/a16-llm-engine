@@ -104,6 +104,15 @@ mod tests {
         }
     }
 }
+/// The memory the experts may take, in bytes; 0: the usual.
+fn room() -> usize {
+    (arg("ram").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0) * 1e9) as usize
+}
+/// Without an NVIDIA card: whether some experts stay on the SSD.
+#[cfg(gpu)]
+fn some_far() -> bool {
+    (1..gpu::cache::whole()).contains(&room())
+}
 /// What a pass takes: with a graphics card the processor has half the work, and 4 threads heat a laptop less than all.
 fn conf() -> run::Conf {
     let (mut pt, mut dt) = pool::usual();
@@ -119,9 +128,8 @@ fn conf() -> run::Conf {
         println!("{} helps reading", v.name);
         gpu::heat::watch(num("heat", 94));
     }
-    let gb = arg("ram").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
     (pt, dt) = (num("pt", pt), num("dt", dt));
-    run::Conf { pt, dt, block, drafts: num("drafts", 3), room: (gb * 1e9) as usize }
+    run::Conf { pt, dt, block, drafts: num("drafts", 3), room: room() }
 }
 fn prof(b: &Buf, n: usize) {
     let t: Vec<_> =

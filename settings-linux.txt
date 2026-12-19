@@ -35,5 +35,10 @@ block = 512
 # Where the processor has an AMD graphics chip in it, that helps reading: remove the # from the next line to do without it.
 # card = off
 
+# GB of memory for the experts, the model's largest part (22.5 GB): the others come from the SSD when they are needed. Less leaves more
+# memory to other programs and makes the model slower. It needs a fast SSD with 23 GB free, where the first start makes a file
+# beside the model. 17 leaves about 5 GB more free and writes 5 to 15% slower; set block = 1024 with it. 0: all in memory.
+ram = 0
+
 # With that help: the hottest the processor may get, in degrees C (it reads slower then). 0: no limit but its own.
 heat = 94

@@ -292,6 +292,9 @@ pub struct Buf {
     cl: P<u32>,
     #[cfg(gpu)]
     ct: P<[u32; 4]>,
+    /// without a card: the experts in memory, if some stay on the SSD
+    #[cfg(gpu)]
+    pub far: Option<P<crate::gpu::cache::Cache>>,
     /// draft logits
     dl: P<f32>,
     lo: P<f32>,
@@ -342,6 +345,8 @@ impl Buf {
             cl: P::shared(c),
             #[cfg(gpu)]
             ct: P::shared(c * 6),
+            #[cfg(gpu)]
+            far: None,
             res: P::shared(n * D4),
             xn: P::shared(n * D4),
             q4: Q::new(n, D4, false),
@@ -1120,11 +1125,47 @@ fn rank(th: &Th, m: &Moe, b: &Buf, n: usize, shared: bool) {
         }
     });
 }
-fn moe(th: &Th, m: &Moe, b: &Buf, n: usize, lp: &mut Lap) {
+fn moe(th: &Th, m: &Moe, b: &Buf, l: usize, n: usize, lp: &mut Lap) {
     route(th, m, b, n);
     rank(th, m, b, n, true);
+    fetch(th, m, b, l, n);
     lp.lap(7);
     work(th, m, b, n, true, lp);
+}
+/// Without a card, for layer l: has the experts that `rank` picked and that are not in memory read. Their jobs come last.
+#[cfg(gpu)]
+fn fetch(th: &Th, m: &Moe, b: &Buf, l: usize, n: usize) {
+    let (Some(far), Ex::K { gu: Kq { tab: Some(tab), .. }, .. }) = (b.far, &m.ex) else { return };
+    th.one(|| unsafe {
+        let (j, far) = (&mut b.jobs.sl(0, 1)[0], &mut *far.0);
+        if n <= SMALL {
+            far.want(l, false, j.iter().filter(|j| j.e < NE).map(|j| (j.e, j.tk.len())));
+        } else {
+            // (an expert with many tokens has several jobs)
+            let mut k = [0; NE];
+            j.iter().filter(|j| j.e < NE).for_each(|j| k[j.e] += j.tk.len());
+            let mut first = [true; NE];
+            far.want_long(l, n, j.iter().filter(|j| j.e < NE && std::mem::take(&mut first[j.e])).map(|j| (j.e, k[j.e])));
+        }
+        let away = |j: &Job| j.e < NE && tab[j.e].load(Acquire).is_null();
+        // (each is looked at once: they come while this sorts)
+        if j.iter().any(away) { j.sort_by_cached_key(away); }
+    });
+}
+#[cfg(not(gpu))]
+fn fetch(_: &Th, _: &Moe, _: &Buf, _: usize, _: usize) {}
+/// Without a card: room for the experts of the layers that were loaded without them, if there are any. `room`: bytes for all
+/// layers' experts.
+#[cfg(gpu)]
+pub fn far(md: &Model, room: usize) -> Option<P<crate::gpu::cache::Cache>> {
+    use crate::gpu::cache::{Cache, parts};
+    let tab: Vec<_> = md.layers.iter().chain([&md.mtp.ly]).map(|l| if let Ex::K { gu, .. } = &l.moe.ex { gu.tab } else { None }).collect();
+    if tab.iter().all(|t| t.is_none()) { return None; }
+    let near: usize = tab.iter().enumerate().filter(|t| t.1.is_none()).map(|t| parts(t.0).iter().sum::<usize>() * NE).sum();
+    let c = Cache::new(None, &md.g.paths[0], tab, room.saturating_sub(near));
+    let (have, all) = c.bytes();
+    println!("experts: {:.1} of {:.1} GB in memory, the others come from the SSD", (near + have) as f64 / 1e9, (near + all) as f64 / 1e9);
+    Some(P(Box::leak(Box::new(c))))
 }
 /// Gives a graphics chip beside the processor the first of the jobs: says how many. The shared expert's are the first, and
 /// the others' only go to it if their layer's weights are where it sees them.
@@ -1544,7 +1585,7 @@ fn one_layer(
         }
         mix(th, &ly.m2, b, 0, m, true, lp);
     }
-    moe(th, &ly.moe, b, n, lp);
+    moe(th, &ly.moe, b, l, n, lp);
 }
 /// Which rows' logits a pass returns.
 #[derive(Clone, Copy, PartialEq)]
@@ -1648,7 +1689,7 @@ pub fn draft(
         attn(th, md, a, b, st, 10, pos0, n, seen.is_none(), &mut lp);
         let Some(seen) = seen else { return };
         mix(th, &m.ly.m2, b, 0, n, true, &mut lp);
-        moe(th, &m.ly.moe, b, n, &mut lp);
+        moe(th, &m.ly.moe, b, L, n, &mut lp);
         th.one(|| unsafe {
             combine(b, n - 1);
             if n > 1 {

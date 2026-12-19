@@ -45,6 +45,14 @@ impl Drop for Busy<'_> {
 }
 /// What the engine needs free to load and run a long chat: without a graphics card, and with one.
 const NEED_GB: [f64; 2] = [26.0, 9.0];
+/// What of the first one is not needed if `ram` keeps some experts on the SSD.
+#[cfg(gpu)]
+fn spared() -> f64 {
+    // (GB in their sense; some layers' experts and some room for the others' stay in memory whatever it says)
+    if crate::some_far() { (crate::gpu::cache::whole() - crate::room().max(12_000_000_000)) as f64 / (1 << 30) as f64 } else { 0.0 }
+}
+#[cfg(not(gpu))]
+fn spared() -> f64 { 0.0 }
 fn free_gb() -> Option<f64> {
     let t = std::fs::read_to_string("/proc/meminfo").ok()?;
     let l = t.lines().find(|l| l.starts_with("MemAvailable"))?;
@@ -71,10 +79,10 @@ impl Gate {
         }
         if k.is_none() {
             let card = self.card();
-            let need = NEED_GB[card.is_ok() as usize];
+            let need = NEED_GB[card.is_ok() as usize] - if card.is_ok() { 0.0 } else { spared() };
             if let Some(g) = free_gb().filter(|&g| g < need) {
                 let why = card.err().filter(|e| !e.is_empty()).map_or(String::new(), |e| format!("{e}; without the card, "));
-                return Err(format!("{why}the model needs {need} GB of free memory to load, and {g:.1} GB are free: close another program that holds a lot (another model?) and try again"));
+                return Err(format!("{why}the model needs {need:.0} GB of free memory to load, and {g:.1} GB are free: close another program that holds a lot (another model?) and try again"));
             }
             let t = Instant::now();
             // a port the system says is free

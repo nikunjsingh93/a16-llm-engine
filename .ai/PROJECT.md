@@ -181,6 +181,11 @@ Git), else `Documents\Models\Qwen4-35B-Atomic`.
   Host and Origin. It refuses to let other machines in without a key, and to load with less than 26 GB free (9 with an NVIDIA card).
 - Expected from `accuracy.sh` there: KL 0.089 on both texts, the same bits for 1, 3 and 4 a pass, one hash for all draft settings.
 
+**Some experts on the SSD** (`ram=`, GB; off by default; 2026-12-19): without an NVIDIA card `load::far_or` gives the Radeon whole layers while `vk::fits`, and loads
+the others without their experts (`Kq::tab`). `model::far` makes a `gpu/cache.rs` cache for those, `model::fetch` asks it after `rank` in each layer. The draft block's
+stay whole. The `.experts` file is the same as with a card; while it is made, `vk::aside` keeps the weights out of the driver's memory. `gate.rs` asks for
+less free memory by what `ram` leaves out. Passes of more than 4 tokens use `want_long` (FINDINGS). Check after changes: `accuracy.sh` with `ram=17`, the same dumps as without.
+
 ## The NVIDIA version
 
 Part of the x86-64 Linux build; used if the driver is there and the card fits (`a16 card` ends with 0). `card=off` leaves it out.

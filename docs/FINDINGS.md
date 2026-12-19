@@ -291,6 +291,26 @@ Ryzen 5 6600H, Radeon 660M, Mesa 26.2.4; the 3,988-token prompt, the same bits t
   showed in one of some 30,000 vectors. What works: quotients worked out in integers, and numbers passed through an xor with a zero it does not know.
 - A build without `.cargo/config.toml` runs, but so slowly that it looks stuck: the vector instructions are then calls.
 
+## Experts on the SSD without a card (2026-12-19)
+
+The server with `ram=`: layers whose experts the graphics chip holds (about 18) stay whole, the others' go through the NVIDIA version's cache and file.
+Its SSD reads 1.3 GB/s. 3988 tokens read, 300 written, second round; the same bits each time:
+
+| | reading | writing | not in memory when asked for | least free |
+|---|---|---|---|---|
+| all in memory, block 512 | 151 | 18.8 | | 3.8 to 4.0 GB |
+| `ram=17`, block 512 | 139 | 17.2 | 1.4% | 9.0 GB |
+| `ram=17`, block 1024 | 153 | 17.5 | 1.1% | 8.8 GB |
+| `ram=17`, block 2048 | 153 | 18.0 | 0.9% | 8.5 GB |
+| `ram=15`, block 2048 | 153 | 17.1 | 2.2% | 10.4 GB |
+
+- **What goes in a long pass**: such a pass needs nearly all experts of every layer, in turn. By the least-used rule the layers not yet reached
+  look least used, so just what is needed next would go. `want_long` instead takes the slots of the layer whose next turn is furthest away (the one just done),
+  and reads the next layer's missing experts while this one is worked on. (By reasoning: the old rule was not measured here. The NVIDIA version still
+  uses it and reads 15.6 GB for 4k tokens; the new one may help there.)
+- Small blocks read the same experts from the SSD more often: 47 GB for this text at 512, 28 at 1024, 14 at 2048.
+- In a chat through the server writing lost more (23.6 to 20.3, one prompt each) than on the benchmark text.
+
 ## Ideas not tried
 
 - The server: a higher `ttm.pages_limit` (a boot setting) would let the chip share the experts of all layers: by calculation 160 to 170 tokens a second. That memory

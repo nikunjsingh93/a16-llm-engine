@@ -14,7 +14,7 @@ pub struct Conf {
     pub block: usize,
     /// the most drafts a pass (0 to 3)
     pub drafts: usize,
-    /// with a graphics card: the most bytes of experts in memory (0: what is free)
+    /// on x86: the most bytes of experts in memory (0: with a graphics card what is free, without one all)
     pub room: usize,
 }
 #[derive(Default, Clone, Copy)]
@@ -69,6 +69,10 @@ impl Runner {
         });
         let mut b = Buf::new(c.block.max(32));
         let card = card::Card::new(md, cap, &mut b, c.room);
+        #[cfg(gpu)]
+        if card.is_none() {
+            b.far = far(md, c.room);
+        }
         let tv = if card.is_some() { [0.040, 0.053, 0.066, 0.077] } else { TV };
         Runner {
             md,
@@ -125,7 +129,16 @@ impl Runner {
     pub fn forward(&mut self, nt: usize, n: usize, want: Want) {
         match &mut self.card {
             Some(c) => c.forward(&self.pool, nt, self.md, &mut self.st, &self.b, n, want),
-            None => forward(&self.pool, nt, self.md, &mut self.st, &self.b, n, want),
+            None => {
+                forward(&self.pool, nt, self.md, &mut self.st, &self.b, n, want);
+                #[cfg(gpu)]
+                if let Some(c) = self.b.far {
+                    // (no thread of the pass is at work any more)
+                    let c = unsafe { &mut *c.0 };
+                    c.age();
+                    c.note();
+                }
+            }
         }
     }
     fn draft(&mut self, nt: usize, pos0: usize, toks: &[u32], look: bool) -> (u32, f32) {
@@ -338,6 +351,10 @@ impl Runner {
     pub fn times(&self) -> String {
         let t: Vec<_> = self.tv.iter().map(|t| format!("{:.1}", t * 1e3)).collect();
         let t = format!("ms a pass of 1-4 tokens: {}; a draft {:.1}", t.join(" "), self.td * 1e3);
+        #[cfg(gpu)]
+        if let Some(c) = self.b.far {
+            return format!("{t}; {}", unsafe { &mut *c.0 }.times());
+        }
         self.card.as_ref().map_or(t.clone(), |c| format!("{t}; {}", c.times()))
     }
 }

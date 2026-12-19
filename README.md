@@ -52,7 +52,7 @@ may be written as `128k`; a wrong line is named and nothing starts. Options can 
 | `follow=` | 1 in start.cmd, else 0 | 1: the server ends when the program that started it ends |
 | `block=` | 2048 | tokens read at a time |
 | `pt=`, `dt=` | 18, 12 | threads for reading and for writing |
-| `card=`, `ram=`, `heat=` | on, 0, 94 | with an NVIDIA card or a built-in Radeon: `off` leaves it out; GB of memory for experts (NVIDIA only; 0: what is free); the hottest the processor may get, in °C (0: no limit) |
+| `card=`, `ram=`, `heat=` | on, 0, 94 | with an NVIDIA card or a built-in Radeon: `off` leaves it out; GB of memory for experts, the others come from the SSD (x86 only; 0: with an NVIDIA card what is free, without one all); the hottest the processor may get, in °C (0: no limit) |
 
 If the linker fails with error 1104, the folder's path is too long: clone to a shorter one.
 
@@ -134,6 +134,16 @@ both texts. It takes 24 to 27 s to load, about 25 GB of memory, and reached 82 �
 
 The graphics chip inside that processor (Radeon 660M) takes a share of the work when reading, through Vulkan, and changes no result by a bit. It needs
 Mesa's Vulkan driver and a user who may use it (group `render`); without them, or with `card = off`, the processor does it all. The figures are for 512 tokens at a time (`block`).
+
+To leave more memory to other programs, `ram = 17` keeps 17 GB of the 22.5 GB of experts in memory and takes the others from the SSD when they are
+needed (23 GB more disk: the first start makes a file beside the model). No result changes by a bit. Measured there with an SSD of 1.3 GB/s, `block = 1024`:
+
+| | all in memory | `ram = 17` |
+|---|---|---|
+| Least memory left free, 38k tokens of chat | 2.2 GB | **7.9 GB** |
+| Reading, 38k tokens through the server | 140 | 141 |
+| Writing, benchmark text / chat | 18.8 / 23.6 | 17.5 / 20.3 |
+| Loading | 27 s | 16 s |
 
 With Rust and a C compiler installed:
 
