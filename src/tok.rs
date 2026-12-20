@@ -184,6 +184,10 @@ impl Tok {
         let i = (0..self.text.len()).find(|&i| self.special[i] && self.text[i] == s.as_bytes());
         i.unwrap_or_else(|| panic!("no token {s}")) as u32
     }
+    /// A marker such as `<|eot|>`, not text.
+    pub fn is_marker(&self, id: u32) -> bool {
+        self.special.get(id as usize) == Some(&true)
+    }
     pub fn bytes(&self, id: u32) -> &[u8] {
         self.text.get(id as usize).map_or(&[], |t| t)
     }

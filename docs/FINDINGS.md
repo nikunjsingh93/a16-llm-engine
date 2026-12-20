@@ -319,6 +319,9 @@ Its SSD reads 1.3 GB/s. 3988 tokens read, 300 written, second round; the same bi
 - Tokens a pass: story 2.6, explanation 3.9, code 6.6, a logic puzzle 8.2. A draft costs 21 ms.
 - Copying what followed the same tokens earlier in the chat: printing a file again with a name changed took 23 passes instead of 30 for 400 tokens; other prompts are unchanged.
 - Heat: the same 700 tokens took 25.6, 26.5 and 32.2 s in runs close together. Fewer threads did not help.
+- An agent's turns kept little of the last reply: the model writes tools as `name.name` and does not always cut text as the tokenizer would. Taking
+  the tokens read already wherever the new prompt has the same text keeps them all.
+- At 20k tokens attention costs a pass of 16 about 56 ms (9 at 1k), close to the processor's arithmetic, not its memory.
 - Fetching weights ahead by hand made passes of 8 and more vectors slower; the processor's own fetching is better.
 
 ## Ideas not tried

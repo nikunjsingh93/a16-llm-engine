@@ -24,10 +24,12 @@ pub struct Conf {
 }
 /// Seconds a pass of so many tokens takes, until that is measured (only the shape stays).
 const TIMES: [(usize, f64); 9] = [(1, 0.094), (4, 0.099), (8, 0.108), (12, 0.122), (16, 0.142), (20, 0.166), (24, 0.186), (28, 0.212), (32, 0.240)];
-fn time(n: usize) -> f64 {
+/// and what each token adds a pass for each position before it (attention; measured at 20k)
+const LOOK: f64 = 1.5e-7;
+fn time(n: usize, at: usize) -> f64 {
     let i = TIMES.iter().position(|t| t.0 >= n).unwrap_or(TIMES.len() - 1).max(1);
     let ((a, x), (b, y)) = (TIMES[i - 1], TIMES[i]);
-    x + (y - x) * (n as f64 - a as f64) / (b - a) as f64
+    x + (y - x) * (n as f64 - a as f64) / (b - a) as f64 + LOOK * (n * at) as f64
 }
 /// The guesses of a pass: each one's token, the one before it (0 is the last known token), and how likely all up to it are.
 #[derive(Default)]
@@ -79,7 +81,7 @@ struct Open {
 impl Tree {
     /// The likeliest ways through the lattice and on as before, `most` guesses at most, as many as bring the most tokens a
     /// second.
-    fn grow(&mut self, last: u32, l: &Lattice, a: Again, most: usize, scale: f64, extra: f64) {
+    fn grow(&mut self, last: u32, l: &Lattice, a: Again, most: usize, scale: f64, extra: f64, at: usize) {
         (self.tok, self.up, self.p, self.again) = (vec![last], vec![0], vec![1.0], None);
         let mut open: Vec<Open> = vec![];
         // a guess's followers; `from`: its own place in the lattice, or None at the root
@@ -106,7 +108,7 @@ impl Tree {
             }
         };
         add(&mut open, 1.0, 0, Some(0), 0, Some(0));
-        let (mut sum, mut best) = (1.0, (1.0 / (time(1) * scale + extra), 1));
+        let (mut sum, mut best) = (1.0, (1.0 / (time(1, at) * scale + extra), 1));
         while self.tok.len() <= most && !open.is_empty() {
             let i = (0..open.len()).max_by(|&a, &b| open[a].p.total_cmp(&open[b].p)).unwrap();
             let o = open.swap_remove(i);
@@ -115,7 +117,7 @@ impl Tree {
             self.up.push(o.up);
             self.p.push(o.p);
             sum += o.p;
-            let r = sum / (time(me + 1) * scale + extra);
+            let r = sum / (time(me + 1, at) * scale + extra);
             if r > best.0 {
                 best = (r, me + 1);
             }
@@ -246,7 +248,7 @@ impl Runner {
             Some(d) if most > 0 => {
                 d.draft(&self.pool, self.c.dt, &self.md, t, crate::dflash::BLOCK.min(self.st.cap - p), &mut self.lat);
                 let a = before.map_or(Again::default(), |(next, k)| Again { next, p: self.seen[k] });
-                self.tree.grow(t, &self.lat, a, most, self.scale, self.extra);
+                self.tree.grow(t, &self.lat, a, most, self.scale, self.extra, p);
             }
             _ => (self.tree.tok, self.tree.up, self.tree.p, self.tree.again) = (vec![t], vec![0], vec![1.0], None),
         }
@@ -257,7 +259,7 @@ impl Runner {
         let i = Instant::now();
         glimmer::forward(&self.pool, self.c.dt, &self.md, &self.st, &self.b, &self.tree.tok, Some(&ways), &(0..n).collect::<Vec<_>>());
         let t1 = i.elapsed().as_secs_f64();
-        self.scale += 0.05 * ((t1 / time(n)).min(2.0 * self.scale) - self.scale);
+        self.scale += 0.05 * ((t1 / time(n, p)).min(2.0 * self.scale) - self.scale);
         let i = Instant::now();
         let mut at = 0;
         loop {

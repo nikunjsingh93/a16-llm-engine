@@ -19,6 +19,17 @@ service `a16`, in place of a llama.cpp launcher (`models-launcher`, disabled), w
 
 ## Recently Completed
 
+- 2026-12-20, evening: **Muse Glimmer in Bolt (JoltDesk) was slow** (asked to check). From Bolt's own timings: thinking set to xhigh (4k to 7k tokens
+  of thinking a turn), and each turn read again everything from about 150 tokens before the last prompt's end, the reply just written included (37 s, then
+  140 s for 12.6k tokens). Two causes, both fixed in `src/glimchat.rs`: the model writes a tool as `bash.bash` (each tool is its own namespace) and the
+  history said `bash`; and the model does not always cut text as the tokenizer would, so a returned reply came out as other tokens. Now earlier calls are
+  written as the model writes them, and where a new prompt has the same text as the tokens read already, those are used (`again`). Bolt-like turns with
+  tool calls now keep all but the last token (before: 45 of 158 written tokens kept). Also the guess tree counts attention, which grows with the context
+  (`LOOK` in `glimrun.rs`): 35.3 to 36.1 tok/s at 20k, the same text. Greedy text the same with guesses 0 and 31 (story, edit), `cargo test` 14 pass.
+  Installed in the model folder and started again. Not seen: Bolt's own requests (it does not save them), so check its `cache_n`.
+  Learned: at 20k tokens attention is 56 of 200 ms in a pass of 16 (9 ms at 1k), and it computes at about 1.6 TFLOPS, so sharing reads between guesses
+  would gain little. Thinking at low or medium in Bolt saves the most.
+
 - 2026-12-20: **Muse Glimmer 1.5 30B runs in this engine on the Zenbook** (asked for), with its DFlash-2 drafter, chat format, tool calls and pictures. Merged into main.
   New files: `src/glimmer.rs`, `q4.rs`, `bfatt.rs`, `dflash.rs`, `glimrun.rs`, `glimchat.rs`, `glimeye.rs`. Changed: `src/serve.rs` (`About`, `listen`), `src/chat.rs` (`Tags`:
   how a format writes calls), `src/tok.rs` (its word pattern), `src/gguf.rs` (the size of type 3), `src/main.rs` (commands, the setting `guesses`), AGENTS, README, PROJECT, FINDINGS.
