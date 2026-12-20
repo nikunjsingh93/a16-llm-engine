@@ -19,7 +19,7 @@ service `a16`, in place of a llama.cpp launcher (`models-launcher`, disabled), w
 
 ## Recently Completed
 
-- 2026-12-20: **Muse Glimmer 1.5 30B runs in this engine on the Zenbook** (asked for), with its DFlash-2 drafter, chat format, tool calls and pictures. On the branch `muse-glimmer`, not merged into main.
+- 2026-12-20: **Muse Glimmer 1.5 30B runs in this engine on the Zenbook** (asked for), with its DFlash-2 drafter, chat format, tool calls and pictures. Merged into main; the Linux build is still to be checked (`cargo check` for x86-64 Windows passes).
   New files: `src/glimmer.rs`, `q4.rs`, `bfatt.rs`, `dflash.rs`, `glimrun.rs`, `glimchat.rs`, `glimeye.rs`. Changed: `src/serve.rs` (`About`, `listen`), `src/chat.rs` (`Tags`:
   how a format writes calls), `src/tok.rs` (its word pattern), `src/gguf.rs` (the size of type 3), `src/main.rs` (commands, the setting `guesses`), AGENTS, README, PROJECT, FINDINGS.
   How it works: PROJECT.md, "Muse Glimmer".
