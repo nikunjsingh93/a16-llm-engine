@@ -23,7 +23,7 @@ Before making changes:
 
 - The target is one model on three kinds of machine: the Zenbook A16, (asked for on 2026-12-13) a Ryzen 5 6600H server on Linux, and (2026-12-14)
   Linux laptops with a 4 GB NVIDIA card. (The server's built-in Radeon helps reading.) Also two image models, on the
-  Zenbook only: the transformers of Ideogram 4.6 dev (since 2026-12-14) and Z-Image-Turbo (2026-12-16) (`a16 draw`, `src/dit.rs`). Don't add support for others unless asked. A change for one must leave the others' results the same, bit for bit.
+  Zenbook only: the transformers of Ideogram 4.6 dev (since 2026-12-14) and Z-Image-Turbo (2026-12-16) (`a16 draw`, `src/dit.rs`), and (2026-12-20) Muse Glimmer 1.5 30B, on the Zenbook only (`src/glimmer.rs`). Don't add support for others unless asked. A change for one must leave the others' results the same, bit for bit.
 - No dependencies: the crate uses only Rust's standard library and the system's own functions (Windows', or Linux's C library;
   NVIDIA's driver library or Vulkan is opened at run time if it is there).
 - After any change to the forward pass, the kernels, the threads or drafting, run `bash scripts/accuracy.sh`. Its 1, 3 and 4

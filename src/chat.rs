@@ -37,27 +37,27 @@ impl Marks {
     }
 }
 /// Text joined between markers, so that words are cut as in the whole prompt.
-struct W<'a> {
-    t: &'a Tok,
-    out: Vec<u32>,
-    text: String,
+pub struct W<'a> {
+    pub t: &'a Tok,
+    pub out: Vec<u32>,
+    pub text: String,
 }
 impl W<'_> {
-    fn s(&mut self, x: &str) -> &mut Self {
+    pub fn s(&mut self, x: &str) -> &mut Self {
         self.text += x;
         self
     }
-    fn flush(&mut self) {
+    pub fn flush(&mut self) {
         self.t.encode(&std::mem::take(&mut self.text), &mut self.out);
     }
-    fn m(&mut self, id: u32) -> &mut Self {
+    pub fn m(&mut self, id: u32) -> &mut Self {
         self.flush();
         self.out.push(id);
         self
     }
 }
 /// A part that is a picture: its address. (A reply's parts are text only.)
-fn picture<'a>(m: &J, part: &'a J) -> Option<&'a str> {
+pub fn picture<'a>(m: &J, part: &'a J) -> Option<&'a str> {
     let u = part.get("image_url");
     let is = matches!(part.get("type").str(), Some("image_url" | "image" | "input_image"));
     if !is || m.get("role").str() == Some("assistant") {
@@ -70,7 +70,7 @@ pub fn pictures(msgs: &[J]) -> Vec<String> {
     let f = |m: &J| m.get("content").arr().iter().filter_map(|p| picture(m, p).map(String::from)).collect::<Vec<_>>();
     msgs.iter().flat_map(f).collect()
 }
-fn body(m: &J) -> String {
+pub fn body(m: &J) -> String {
     match m.get("content") {
         J::Str(x) => x.clone(),
         J::Arr(a) => a.iter().filter_map(|p| p.get("text").str()).collect(),
@@ -196,8 +196,23 @@ pub enum Bit {
     /// the next part of the arguments' JSON text
     Args(String),
 }
+/// How a format writes a call.
+pub struct Tags {
+    /// before the calls, if anything
+    pub wrap: &'static str,
+    pub call: [&'static str; 2],
+    pub arg: [&'static str; 2],
+    pub unarg: &'static str,
+    /// after a call, if several may follow each other
+    pub uncall: &'static str,
+    /// whether a value stands on lines of its own
+    pub lines: bool,
+}
+pub const QWEN: Tags = Tags { wrap: "", call: ["<function=", ">"], arg: ["<parameter=", ">"], unarg: "</parameter>", uncall: "", lines: true };
 enum At {
     Head,
+    /// the call is whole; what follows it is in `buf`
+    Done,
     Between,
     /// inside a text value; whether it has just begun
     Text(bool),
@@ -212,15 +227,21 @@ pub struct Live<'a> {
     pub name: String,
     at: At,
     args: usize,
+    f: &'static Tags,
 }
-const SHUT: &str = "</parameter>";
 fn inner(x: &str) -> String {
     let q = s(x).text(false);
     q[1..q.len() - 1].to_string()
 }
 impl<'a> Live<'a> {
     pub fn new(tools: &'a [J]) -> Live<'a> {
-        Live { tools, buf: String::new(), name: String::new(), at: At::Head, args: 0 }
+        Live::of(tools, &QWEN)
+    }
+    pub fn of(tools: &'a [J], f: &'static Tags) -> Live<'a> {
+        Live { tools, buf: String::new(), name: String::new(), at: At::Head, args: 0, f }
+    }
+    pub fn done(&self) -> bool {
+        matches!(self.at, At::Done)
     }
     fn tool(&self) -> Option<&'a J> {
         let f = self.tools.iter().map(|t| if *t.get("function") != J::Null { t.get("function") } else { t });
@@ -231,7 +252,7 @@ impl<'a> Live<'a> {
     }
     /// Whether nothing is missing but the closing marker.
     pub fn whole(&self) -> bool {
-        matches!(self.at, At::Between)
+        matches!(self.at, At::Between | At::Done)
     }
     /// Takes more text. False: this is no call (all of it is still in `buf`).
     pub fn feed(&mut self, x: &str, out: &mut Vec<Bit>) -> bool {
@@ -239,19 +260,35 @@ impl<'a> Live<'a> {
         loop {
             match self.at {
                 At::Head => {
-                    let (t, tag) = (self.buf.trim_start(), "<function=");
+                    let (mut t, tag, wrap) = (self.buf.trim_start(), self.f.call[0], self.f.wrap);
+                    if !wrap.is_empty() {
+                        if wrap.starts_with(t) {
+                            return true;
+                        }
+                        t = t.strip_prefix(wrap).unwrap_or(t).trim_start();
+                    }
                     if !t.starts_with(tag) {
                         return tag.starts_with(t);
                     }
-                    let Some((n, rest)) = t[tag.len()..].split_once('>') else { return t.len() < 200 };
+                    let Some((n, rest)) = t[tag.len()..].split_once(self.f.call[1]) else { return t.len() < 200 };
                     (self.name, self.buf) = (n.to_string(), rest.to_string());
+                    // (a tool without a namespace may be called as one of its own: f.f)
+                    if let Some((_, n)) = self.name.rsplit_once('.').filter(|_| !self.f.wrap.is_empty() && !self.known()) {
+                        self.name = n.to_string();
+                    }
                     self.at = At::Between;
                     out.push(Bit::Name(self.name.clone()));
                     out.push(Bit::Args("{".into()));
                 }
                 At::Between => {
-                    let Some((_, p)) = self.buf.split_once("<parameter=") else { return true };
-                    let Some((n, rest)) = p.split_once('>') else { return true };
+                    let p = self.buf.find(self.f.arg[0]);
+                    if let Some(i) = self.buf.find(self.f.uncall).filter(|&i| !self.f.uncall.is_empty() && p.is_none_or(|p| i < p)) {
+                        self.buf.drain(..i + self.f.uncall.len());
+                        self.at = At::Done;
+                        return true;
+                    }
+                    let Some(p) = p.map(|p| &self.buf[p + self.f.arg[0].len()..]) else { return true };
+                    let Some((n, rest)) = p.split_once(self.f.arg[1]) else { return true };
                     // a value is text unless the tool's schema says otherwise
                     let ty = self.tool().map(|f| f.get("parameters").get("properties").get(n).get("type"));
                     let text = ty.is_some_and(|t| t.str() == Some("string"));
@@ -261,17 +298,18 @@ impl<'a> Live<'a> {
                     self.args += 1;
                     self.at = if text { At::Text(true) } else { At::Value };
                 }
+                At::Done => return true,
                 At::Text(new) => {
                     if new && !self.buf.is_empty() {
-                        if self.buf.starts_with('\n') {
+                        if self.f.lines && self.buf.starts_with('\n') {
                             self.buf.remove(0);
                         }
                         self.at = At::Text(false);
-                    } else if let Some(i) = self.buf.find(SHUT) {
+                    } else if let Some(i) = self.buf.find(self.f.unarg) {
                         self.shut(i, out);
                     } else {
                         // the end may be the start of the closing tag, or the line break before it
-                        let mut n = self.buf.len().saturating_sub(SHUT.len() + 1);
+                        let mut n = self.buf.len().saturating_sub(self.f.unarg.len() + 1);
                         while !self.buf.is_char_boundary(n) {
                             n -= 1;
                         }
@@ -281,7 +319,7 @@ impl<'a> Live<'a> {
                         return true;
                     }
                 }
-                At::Value => match self.buf.find(SHUT) {
+                At::Value => match self.buf.find(self.f.unarg) {
                     Some(i) => self.shut(i, out),
                     None => return true,
                 },
@@ -291,7 +329,7 @@ impl<'a> Live<'a> {
     /// The value ends at i.
     fn shut(&mut self, i: usize, out: &mut Vec<Bit>) {
         let v = &self.buf[..i];
-        let v = v.strip_suffix('\n').unwrap_or(v);
+        let v = if self.f.lines { v.strip_suffix('\n').unwrap_or(v) } else { v };
         out.push(Bit::Args(if let At::Text(_) = self.at {
             inner(v) + "\""
         } else {
@@ -299,7 +337,7 @@ impl<'a> Live<'a> {
             let v = v.strip_suffix('\n').unwrap_or(v);
             J::parse(v).unwrap_or_else(|| s(v)).text(false)
         }));
-        self.buf.drain(..(i + SHUT.len()).min(self.buf.len()));
+        self.buf.drain(..(i + self.f.unarg.len()).min(self.buf.len()));
         self.at = At::Between;
     }
     /// The closing marker has come.

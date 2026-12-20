@@ -222,6 +222,26 @@ format the browser reads.
 
 It answers this computer only (the Linux launcher can let others in, with a key), one reply at a time (others wait).
 
+## Muse Glimmer 1.5 30B
+
+On the Zenbook, `a16 serve` also runs Meta's Muse Glimmer 1.5 30B (its own INT4 GGUF in Q4_K, not other quantizations): text, thinking, tool calls and pictures,
+with the same server and chat page. Put `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, the `dflash` file (its drafter) and the `mmproj` file in one folder:
+
+```powershell
+.\target\release\a16.exe serve C:\path\to\Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf ctx=131072 port=8191
+```
+
+It is a dense model, so each pass reads all its weights, and the engine checks up to 31 guesses in a pass (`guesses=`, the engine picks how many are worth it).
+They never change a reply with temperature 0. Tokens a second, seven prompts of 400 tokens in two rounds in turn with llama.cpp b13527 and the same drafter, on the same processor:
+
+| | a16 | llama.cpp |
+|---|---|---|
+| reading 2,600 tokens | 171 | 45 |
+| writing code | 33 | 13 |
+| writing an explanation | 21 | 9 |
+| writing a story | 16 | 8 |
+| all seven prompts | 26 | 11 |
+
 ## Pictures with Ideogram 4.6 dev and Z-Image-Turbo
 
 On the Zenbook, a16 also runs the image transformers of Ideogram 4.6 dev (Q4_K_M GGUF) and Z-Image-Turbo (Q4_K), the slow part

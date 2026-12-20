@@ -1,12 +1,24 @@
 #![allow(clippy::missing_safety_doc, clippy::needless_range_loop)]
 mod attn;
+#[cfg(target_arch = "aarch64")]
+mod bfatt;
 mod chat;
 mod delta;
+#[cfg(target_arch = "aarch64")]
+mod dflash;
 #[cfg(target_arch = "aarch64")]
 mod dit;
 #[cfg(target_arch = "aarch64")]
 mod draw;
 mod gate;
+#[cfg(target_arch = "aarch64")]
+mod glimmer;
+#[cfg(target_arch = "aarch64")]
+mod glimrun;
+#[cfg(target_arch = "aarch64")]
+mod glimchat;
+#[cfg(target_arch = "aarch64")]
+mod glimeye;
 mod gguf;
 #[cfg(gpu)]
 mod gpu;
@@ -24,6 +36,8 @@ mod model;
 #[cfg(target_arch = "aarch64")]
 mod npy;
 mod pool;
+#[cfg(target_arch = "aarch64")]
+mod q4;
 mod run;
 mod serve;
 #[cfg(windows)]
@@ -72,6 +86,8 @@ fn settings(text: &str) -> Result<Vec<(String, String)>, String> {
             "ctx" => 2048..=262144,
             "port" => 1..=65535,
             "drafts" => 0..=3,
+            // (Muse Glimmer's own)
+            "guesses" => 0..=31,
             "most" => 64..=4096,
             "block" => 256..=4096,
             "pt" | "dt" => 1..=pool::all(),
@@ -82,7 +98,7 @@ fn settings(text: &str) -> Result<Vec<(String, String)>, String> {
                 o.push((k, v.to_string()));
                 continue;
             }
-            _ => return Err(bad("no such setting (ctx, port, mmproj, most, drafts, block, pt, dt, host, key, page, idle, card, ram, heat)")),
+            _ => return Err(bad("no such setting (ctx, port, mmproj, most, drafts, guesses, block, pt, dt, host, key, page, idle, card, ram, heat)")),
         };
         if !number(v).is_some_and(|n| within.contains(&n)) {
             return Err(bad(&format!("this takes a number from {} to {}", within.start(), within.end())));
@@ -245,6 +261,17 @@ fn main() {
     if matches!(std::env::args().nth(1).as_deref(), Some("draw" | "ideogram")) {
         return draw::cli();
     }
+    #[cfg(target_arch = "aarch64")]
+    if std::env::args().nth(1).as_deref() == Some("q4") {
+        return q4::bench(num("pt", 0));
+    }
+    #[cfg(target_arch = "aarch64")]
+    if std::env::args().nth(1).as_deref() == Some("glimmer") {
+        let raw = std::fs::read(arg("tokens").unwrap()).unwrap();
+        let mut tk: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        tk.truncate(num("n", tk.len()));
+        return glimrun::cli(&std::env::args().nth(2).unwrap(), tk);
+    }
     if std::env::args().nth(1).as_deref() == Some("kern") {
         return kbench();
     }
@@ -289,6 +316,10 @@ fn main() {
             sys::follow(p);
         }
         read_settings();
+        #[cfg(target_arch = "aarch64")]
+        if glimmer::is(&gguf::Gguf::open(std::path::Path::new(&path))) {
+            return glimchat::serve(std::path::Path::new(&path), num("ctx", 32768), num("port", 8190) as u16, num("most", 1024).clamp(64, 4096));
+        }
         let p = path.clone();
         // the tokenizer needs no model: read beside it
         let tk = std::thread::spawn(move || tok::Tok::new(&gguf::Gguf::open(std::path::Path::new(&p))));

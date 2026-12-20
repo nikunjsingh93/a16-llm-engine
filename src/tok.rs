@@ -11,6 +11,8 @@ pub struct Tok {
     text: Vec<Vec<u8>>,
     byte: [u32; 256],
     special: Vec<bool>,
+    /// words as Muse Glimmer cuts them
+    glimmer: bool,
 }
 fn flags(c: char) -> u8 {
     RANGES[RANGES.partition_point(|&(s, _)| s <= c as u32) - 1].1
@@ -52,6 +54,66 @@ fn words(s: &str) -> Vec<(usize, usize)> {
             let r = run(i, &ws);
             if e > k {
                 run(e, &nl)
+            } else if let Some(p) = (i..r).rev().find(|&p| nl(p)) {
+                p + 1
+            } else if r == n || r - i == 1 {
+                r
+            } else {
+                r - 1
+            }
+        };
+        out.push((at(i), at(end)));
+        i = end;
+    }
+    out
+}
+/// The words of GPT-4o's pattern, where only the ASCII letters have a case: letters end before a capital that follows a
+/// small one, and take an English ending ('s, 'll) with them; up to three digits; other signs with the line breaks and
+/// slashes after them; line breaks; spaces.
+fn words_glimmer(s: &str) -> Vec<(usize, usize)> {
+    let cs: Vec<(usize, char, u8)> = s.char_indices().map(|(i, c)| (i, c, flags(c))).collect();
+    let n = cs.len();
+    let (num, let_) = (|i: usize| cs[i].2 & 2 != 0, |i: usize| cs[i].2 & 4 != 0);
+    let up = |i: usize| cs[i].2 & 20 != 0 && !cs[i].1.is_ascii_lowercase();
+    let low = |i: usize| cs[i].2 & 20 != 0 && !cs[i].1.is_ascii_uppercase();
+    let ws = |i: usize| cs[i].1.is_whitespace();
+    let nl = |i: usize| matches!(cs[i].1, '\r' | '\n');
+    let run = |mut i: usize, f: &dyn Fn(usize) -> bool| {
+        while i < n && f(i) {
+            i += 1;
+        }
+        i
+    };
+    // capitals (or none), then at least one other letter; or capitals alone
+    let mixed = |k: usize| {
+        let u = run(k, &up);
+        (k..=u).rev().find(|&j| j < n && low(j)).map(|j| run(j, &low))
+    };
+    let caps = |k: usize| Some(run(k, &up)).filter(|&u| u > k);
+    let ending = |i: usize| {
+        let c = |k: usize| if i + k < n { cs[i + k].1.to_ascii_lowercase() } else { '\0' };
+        match (c(0), c(1), c(2)) {
+            ('\'', 's' | 't' | 'm' | 'd', _) => i + 2,
+            ('\'', 'r' | 'v', 'e') | ('\'', 'l', 'l') => i + 3,
+            _ => i,
+        }
+    };
+    let at = |i: usize| if i < n { cs[i].0 } else { s.len() };
+    let mut out = vec![];
+    let mut i = 0;
+    while i < n {
+        let first = !nl(i) && !let_(i) && !num(i);
+        let word = |f: &dyn Fn(usize) -> Option<usize>| if first { f(i + 1) } else { None }.or_else(|| f(i));
+        let end = if let Some(e) = word(&mixed).or_else(|| word(&caps)) {
+            ending(e)
+        } else if num(i) {
+            run(i, &num).min(i + 3)
+        } else {
+            let k = i + (cs[i].1 == ' ') as usize;
+            let e = run(k, &|i| !ws(i) && !let_(i) && !num(i));
+            let r = run(i, &ws);
+            if e > k {
+                run(e, &|i| nl(i) || cs[i].1 == '/')
             } else if let Some(p) = (i..r).rev().find(|&p| nl(p)) {
                 p + 1
             } else if r == n || r - i == 1 {
@@ -114,7 +176,8 @@ impl Tok {
                 ranks.entry((x, y)).or_insert((r as u32, z));
             }
         }
-        Tok { ids, ranks, text, byte, special }
+        let glimmer = matches!(g.kv.get("tokenizer.ggml.pre"), Some(V::S(p)) if p == b"inkling2");
+        Tok { ids, ranks, text, byte, special, glimmer }
     }
     /// The id of a marker such as `<|im_end|>`.
     pub fn marker(&self, s: &str) -> u32 {
@@ -126,7 +189,7 @@ impl Tok {
     }
     /// Plain text to tokens: what reads like a marker stays text.
     pub fn encode(&self, s: &str, out: &mut Vec<u32>) {
-        for (a, b) in words(s) {
+        for (a, b) in if self.glimmer { words_glimmer(s) } else { words(s) } {
             let w = &s.as_bytes()[a..b];
             match self.ids.get(w) {
                 Some(&id) => out.push(id),

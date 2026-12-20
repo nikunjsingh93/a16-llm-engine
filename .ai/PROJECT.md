@@ -8,6 +8,7 @@ An inference engine for Qwen4-35B-A3B (Q4 GGUF) on an ASUS Zenbook A16, written 
 It has a local server with a chat page and an OpenAI-style API. Since 2026-12-13 it also runs on an x86-64 Linux server (Ryzen 5 6600H, AVX2),
 and since 2026-12-14 on Linux laptops with a 4 GB NVIDIA card (ThinkPad P1, 16 GB). On the server the processor's built-in graphics (Radeon, through
 Vulkan) helps reading. Since 2026-12-14 it also runs the image transformer of Ideogram 4.6 dev on the Zenbook, and since 2026-12-16 Z-Image-Turbo's (`a16 draw`, below).
+Since 2026-12-20 the Zenbook also runs a second language model, Muse Glimmer 1.5 30B ("Muse Glimmer", below).
 
 ## Technology Stack
 
@@ -33,6 +34,9 @@ Vulkan) helps reading. Since 2026-12-14 it also runs the image transformer of Id
 | `src/ideogram.rs`, `zimage.rs` | what goes in and comes out of each: Ideogram 4.6 dev, Z-Image-Turbo |
 | `src/draw.rs`, `lora.rs`, `npy.rs` | the command (`a16 draw run`, `serve`, `cmp`); add-ons (LoRA); .npy files |
 | `scripts/ideogram-draw.py`, `ideogram-check.py` | a picture from a prompt (with stable-diffusion.cpp's `sd-cli`); the transformer in plain numpy |
+| `src/glimmer.rs`, `q4.rs`, `bfatt.rs` | Muse Glimmer 1.5 (ARM only): the forward pass; its 4-bit products; its attention in bf16 |
+| `src/dflash.rs`, `glimrun.rs` | its drafter; reading, the tree of guesses, writing, `a16 glimmer` |
+| `src/glimchat.rs`, `glimeye.rs` | its chat format and side of the server; its vision tower |
 | `src/load.rs`, `gguf.rs` | weights into this engine's layout; the GGUF reader |
 | `src/pool.rs`, `sys.rs`, `linux.rs` | pinned threads and barriers; Windows calls; the same for Linux |
 | `src/arm`, `src/x86` | the kernels of `kern`, `attn`, `delta` and `vision` for each processor, under the same names |
@@ -51,6 +55,28 @@ Vulkan) helps reading. Since 2026-12-14 it also runs the image transformer of Id
 **Model** (GGUF architecture `qwen4exp`): 40 layers and a draft block (`blk.40`), width 2048, four residual streams mixed
 before each block (hyper-connections), vocabulary 248,320. Every fourth layer is sparse attention, the rest Gated DeltaNet. Each
 layer has 256 experts, 8 used a token, and a shared one. An n-gram table lookup joins at layer 1.
+
+**Muse Glimmer 1.5 30B** (since 2026-12-20, Zenbook only; `serve` picks it by the GGUF's architecture `muse-glimmer`). A dense model: 52
+layers, width 6656, feed-forward 19968, 32 query and 2 key heads of 128, vocabulary 202,048. Three of four layers see a window of 2,048
+tokens and use positions; every fourth sees everything and has none. The files are Meta's own INT4 (trained at 4 bits) in Q4_K: model,
+`dflash...` (drafter) and `mmproj...` (vision), the last two found beside the model by name. It shares the pool, the GGUF reader,
+the server's HTTP side and the vision tiles with Qwen4, but no kernel was changed for it.
+- `q4.rs`: every 256 columns have one step and one offset, so the weights keep their 4 bits, 16 rows by 256 columns a strip. `few` (up to 32
+  vectors, writing) gives the same bits whatever else is in the pass; `many` (reading) makes strips int8 first. Writing is bound by
+  memory: about 13.4 GB a pass, 91 ms for one token and about 120 for 12, so **many guesses a pass is what makes it fast**.
+- `forward(.., ways, ..)`: a pass may hold a tree; each token names its ancestors, and nothing is kept until `keep`. All positions' keys and
+  values are stored, so going back is setting `pos` (no kept states as for Qwen4). About 53 KB a token.
+- The drafter (DFlash-2) reads the inputs of layers 2, 14, 26, 38 and 50 and guesses 15 places at once, 16 candidates each, with how likely
+  each follows each. `Tree::grow` takes the likeliest ways first and stops where tokens a second would fall, by the measured pass time.
+  A place earlier in the chat where the same tokens stood adds its continuation (`again`), past 15 tokens too.
+  The reply's tokens are always picked from the model's own logits, so drafts do not change them.
+- Chat: every message names whom it is for (`to=self` thinking, `to=user`, `to=<tool>`). `off` as effort answers at once (with tools: effort low).
+- Vision: the weights stay in the file; about 6.5 s for a picture of 1,000 tokens, then nothing for the same picture again.
+- Not for it: `a16 gate` says Qwen4's name in `/v1/models`; x86 and cards do not run it.
+- Checks: `a16 glimmer <gguf> tokens=<int32 file> [gen=] [guesses=0..31] [dump= from= step=1..32] [sizes=n]`; the environment `A16_EXACT=1` computes the products
+  without rounding. Expected: `dump` with step 1, 3, 7, 20 and 32 the same bytes; the same "first ids" hash for any `guesses`.
+  Against llama.cpp on 512 positions: exact 508 the same best token, this engine 493 (KL to the exact one 0.008).
+- Tried, no gain: fetching strips ahead in `few` (slower from 8 vectors on), work items of 16 or 32 rows, 14, 16 or 17 threads.
 
 **Local Image Studio**, the owner's image app that uses `a16 draw`, is in its own public repository,
 `nikunjsingh93/local-image-studio` (since 2026-12-15): `studio.py` (the server, its sd-cli scripts), `assets/` (the page, the

@@ -11,26 +11,40 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const NAME: &str = "qwen4-35b-a3b";
+/// What the server says of its model, and takes when a request names nothing.
+pub struct About {
+    pub name: &'static str,
+    /// on the chat page
+    pub title: &'static str,
+    pub efforts: &'static [&'static str],
+    pub top_k: f64,
+    /// the size a picture is read at
+    pub fit: fn(usize, usize, usize) -> (usize, usize),
+}
+const QWEN: About = About { name: "qwen4-35b-a3b", title: "Qwen4 35B", efforts: &["low", "high", "xhigh"], top_k: 20.0, fit: vision::fit };
+pub static ABOUT: std::sync::OnceLock<About> = std::sync::OnceLock::new();
+fn about() -> &'static About {
+    ABOUT.get_or_init(|| QWEN)
+}
 #[derive(Clone, Copy)]
-struct Samp {
-    temp: f32,
-    top_k: usize,
-    top_p: f32,
-    min_p: f32,
+pub struct Samp {
+    pub temp: f32,
+    pub top_k: usize,
+    pub top_p: f32,
+    pub min_p: f32,
 }
-struct Req {
-    msgs: Vec<J>,
-    pics: Vec<Pixmap>,
-    tools: Vec<J>,
-    effort: String,
-    sp: Samp,
-    seed: u64,
-    max: usize,
-    stop: Vec<String>,
-    out: Sender<Ev>,
+pub struct Req {
+    pub msgs: Vec<J>,
+    pub pics: Vec<Pixmap>,
+    pub tools: Vec<J>,
+    pub effort: String,
+    pub sp: Samp,
+    pub seed: u64,
+    pub max: usize,
+    pub stop: Vec<String>,
+    pub out: Sender<Ev>,
 }
-enum Ev {
+pub enum Ev {
     Think(String),
     Text(String),
     /// a call's name, then its arguments' JSON text in pieces
@@ -42,7 +56,7 @@ enum Ev {
     Fail(String),
 }
 /// A small random generator (splitmix64).
-struct Rng(u64);
+pub struct Rng(pub u64);
 impl Rng {
     fn unit(&mut self) -> f32 {
         self.0 = self.0.wrapping_add(0x9E3779B97F4A7C15);
@@ -52,7 +66,7 @@ impl Rng {
         ((z ^ (z >> 31)) >> 40) as f32 / (1u64 << 24) as f32
     }
 }
-fn pick(l: &[f32], sp: &Samp, r: &mut Rng) -> u32 {
+pub fn pick(l: &[f32], sp: &Samp, r: &mut Rng) -> u32 {
     let k = if sp.temp <= 0.0 { 1 } else if sp.top_k == 0 { 1000 } else { sp.top_k.min(1000) };
     // the k largest, by a threshold that rises as better ones come
     let mut c: Vec<(f32, u32)> = Vec::with_capacity(2 * k + 64);
@@ -93,12 +107,8 @@ fn pick(l: &[f32], sp: &Samp, r: &mut Rng) -> u32 {
     c[0].1
 }
 
-/// `most`: the tokens a picture may have.
-pub fn serve(md: &'static Model, tk: &Tok, c: Conf, ctx: usize, port: u16, tower: Option<Tower>, most: usize) {
-    let most = if tower.is_some() { most } else { 0 };
-    let mut r = Runner::new(md, ctx, c);
-    r.tower = tower;
-    let k = Marks::new(tk);
+/// Takes requests, each connection in a thread of its own.
+pub fn listen(ctx: usize, port: u16, most: usize) -> Receiver<Req> {
     let (tx, rx) = channel::<Req>();
     let l = TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|e| {
         eprintln!("port {port}: {e}");
@@ -113,6 +123,15 @@ pub fn serve(md: &'static Model, tk: &Tok, c: Conf, ctx: usize, port: u16, tower
             });
         }
     });
+    rx
+}
+/// `most`: the tokens a picture may have.
+pub fn serve(md: &'static Model, tk: &Tok, c: Conf, ctx: usize, port: u16, tower: Option<Tower>, most: usize) {
+    let most = if tower.is_some() { most } else { 0 };
+    let mut r = Runner::new(md, ctx, c);
+    r.tower = tower;
+    let k = Marks::new(tk);
+    let rx = listen(ctx, port, most);
     // the kernels' first use pages everything in
     r.prompt(&[k.start, k.end], &[], |_| true);
     println!("ready: http://127.0.0.1:{port} (chat page; API under /v1), context {ctx}, pictures {}", if most > 0 { "on" } else { "off" });
@@ -269,6 +288,10 @@ fn send(w: &mut TcpStream, code: &str, ty: &str, b: &[u8]) -> std::io::Result<()
     write!(w, "HTTP/1.1 {code}\r\nContent-Type: {ty}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", b.len())?;
     w.write_all(b)
 }
+fn page() -> String {
+    let (a, p) = (about(), include_str!("page.html").replace(QWEN.title, about().title));
+    if a.efforts.contains(&"medium") { p.replace("<option>low", "<option>low<option>medium") } else { p }
+}
 fn fail(w: &mut TcpStream, m: &str) -> std::io::Result<()> {
     let e = obj([("error", obj([("message", s(m)), ("type", s("invalid_request_error"))]))]);
     send(w, "400 Bad Request", "application/json", e.text(false).as_bytes())
@@ -278,7 +301,7 @@ pub fn models(ctx: usize, most: usize) -> String {
     // the same facts under the names different clients look for
     let (n, list) = (J::Num(ctx as f64), |x: &[&str]| J::Arr(x.iter().map(|x| s(x)).collect()));
     let m = obj([
-        ("id", s(NAME)),
+        ("id", s(about().name)),
         ("object", s("model")),
         ("owned_by", s("a16")),
         ("context_length", n.clone()),
@@ -286,7 +309,7 @@ pub fn models(ctx: usize, most: usize) -> String {
         ("meta", obj([("n_ctx", n)])),
         ("input_modalities", list(if most > 0 { &["text", "image"] } else { &["text"] })),
         ("supports_reasoning", J::Bool(true)),
-        ("reasoning_effort_levels", list(&["low", "high", "xhigh"])),
+        ("reasoning_effort_levels", list(about().efforts)),
     ]);
     let l = obj([("object", s("list")), ("data", J::Arr(vec![m]))]);
     l.text(false)
@@ -338,7 +361,7 @@ fn conn(mut w: TcpStream, tx: Sender<Req>, ctx: usize, most: usize) -> std::io::
     }
     let path = path.split('?').next().unwrap_or("");
     match (method.as_str(), path) {
-        ("GET", "/") => send(&mut w, "200 OK", "text/html; charset=utf-8", include_bytes!("page.html")),
+        ("GET", "/") => send(&mut w, "200 OK", "text/html; charset=utf-8", page().as_bytes()),
         ("GET", "/health") => send(&mut w, "200 OK", "application/json", b"{\"status\":\"ok\"}"),
         ("GET", "/v1/models") => {
             send(&mut w, "200 OK", "application/json", models(ctx, most).as_bytes())
@@ -364,7 +387,7 @@ fn picture(u: &str, most: usize) -> Result<Pixmap, String> {
     let d = u.strip_prefix("data:").and_then(|u| u.split_once(";base64,"));
     let d = d.ok_or("a picture is sent as a data URL: data:image/png;base64,...")?.1;
     let p = image::decode(&image::base64(d).ok_or("a picture's base64 is broken")?)?;
-    let (w, h) = vision::fit(p.w, p.h, most);
+    let (w, h) = (about().fit)(p.w, p.h, most);
     Ok(p.resize(w, h))
 }
 fn chat_api(mut w: TcpStream, q: J, tx: Sender<Req>, most: usize) -> std::io::Result<()> {
@@ -386,6 +409,7 @@ fn chat_api(mut w: TcpStream, q: J, tx: Sender<Req>, most: usize) -> std::io::Re
     let effort = match (think, q.get("reasoning_effort").str()) {
         (Some(false), _) | (_, Some("off" | "none" | "minimal")) => "off",
         (_, Some("low")) => "low",
+        (_, Some("medium")) if about().efforts.contains(&"medium") => "medium",
         (_, Some("xhigh" | "max")) => "xhigh",
         _ => "high",
     };
@@ -404,7 +428,7 @@ fn chat_api(mut w: TcpStream, q: J, tx: Sender<Req>, most: usize) -> std::io::Re
         effort: effort.to_string(),
         sp: Samp {
             temp: f("temperature", 1.0) as f32,
-            top_k: f("top_k", 20.0).max(0.0) as usize,
+            top_k: f("top_k", about().top_k).max(0.0) as usize,
             top_p: f("top_p", 0.95) as f32,
             min_p: f("min_p", 0.0) as f32,
         },
@@ -422,7 +446,7 @@ fn chat_api(mut w: TcpStream, q: J, tx: Sender<Req>, most: usize) -> std::io::Re
             ("id".to_string(), s(&id)),
             ("object".to_string(), s(kind)),
             ("created".to_string(), J::Num(now.as_secs() as f64)),
-            ("model".to_string(), s(NAME)),
+            ("model".to_string(), s(about().name)),
         ]
     };
     let progress = q.get("return_progress").bool() == Some(true);

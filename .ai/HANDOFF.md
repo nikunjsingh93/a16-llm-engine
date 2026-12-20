@@ -2,7 +2,7 @@
 
 ## Last Updated
 
-Date: 2026-12-19
+Date: 2026-12-20
 Agent: Claude Code (Opus 5.5)
 
 ## Current State
@@ -18,6 +18,26 @@ The version for Linux laptops with a 4 GB NVIDIA card is in `main` too (merged 2
 service `a16`, in place of a llama.cpp launcher (`models-launcher`, disabled), with its settings in a file outside the repository.
 
 ## Recently Completed
+
+- 2026-12-20: **Muse Glimmer 1.5 30B runs in this engine on the Zenbook** (asked for), with its DFlash-2 drafter, chat format, tool calls and pictures. On the branch `muse-glimmer`, not merged into main.
+  New files: `src/glimmer.rs`, `q4.rs`, `bfatt.rs`, `dflash.rs`, `glimrun.rs`, `glimchat.rs`, `glimeye.rs`. Changed: `src/serve.rs` (`About`, `listen`), `src/chat.rs` (`Tags`:
+  how a format writes calls), `src/tok.rs` (its word pattern), `src/gguf.rs` (the size of type 3), `src/main.rs` (commands, the setting `guesses`), AGENTS, README, PROJECT, FINDINGS.
+  How it works: PROJECT.md, "Muse Glimmer".
+  Against llama.cpp b13527 (processor, 12 threads, DFlash-2 at 4 a pass), in turn, two rounds of seven prompts of 400 tokens, thinking low, on AC: writing 26 against 11 tok/s
+  over all (2.1 to 3.2 times by prompt), reading 2.6k tokens 171 against 45. Shorter runs from cold are faster (30 to 55, repeating code up to 80). A picture of 1,000 tokens: 6.5 s.
+  Checked: exact products against llama.cpp 508 of 511 the same best token; 1, 7 and 32 tokens a pass the same bits; the same greedy text with guesses 0 and 31 (two prompts of
+  250 tokens); tokenizer the same as llama-tokenize on a book and odd text; tool calls, two in one message; a 22k-token prompt with two hidden notes; hanging up; the start script.
+  The others unchanged: `accuracy.sh` as recorded (0.0956 / 0.0859, one hash 917c85371773f41e); Qwen4's server gives the same bytes as the last commit's for
+  text, a tool call, a picture, a stream and the page; `a16 draw` the same bytes for both image models (random inputs, 2 steps); `cargo test --release` 14 pass.
+  Installed beside the model (`a16.exe`, `settings.txt` with port 8191, `Start A16 Muse-Glimmer-1.5.bat`). The Qwen4 folder and the Image Studio keep their builds.
+  Not tested: chats beyond 23k tokens, hours of use, many pictures, the x86 build (the new files are ARM only, but `serve.rs`, `chat.rs` and `tok.rs` are shared: build it
+  on Linux before a release). `a16 gate` would report Qwen4's name for it. Writing slows by about a fifth once the laptop is hot.
+  Next: that Linux build and test; attention of long prompts (22k tokens read at 147 tok/s).
+
+- 2026-12-19, later: **Muse Glimmer 1.5 30B tried on the Zenbook** with llama.cpp b13171 on the processor (asked for; no engine code changed, a16 does not run it).
+  Meta's own Q4_K file, thinking low, on AC, one short run each: reading 49 tok/s at 2.8k tokens, writing 7.5 to 8.4 without drafts, 9 to 14 with its DFlash-2 drafter at 4 a pass
+  (8 and 15 a pass were no faster). It is dense, so every token reads all 15.7 GB. This engine with Qwen4, same prompts: reading 538, writing 50 to 58. Both answered all four prompts
+  rightly (Qwen4 first wrote a wrong assert, then corrected it). Pictures need a llama.cpp from 18 December or later (its PR 35153); not tested. Nor was the GPU.
 
 - 2026-12-19: **experts on the SSD without an NVIDIA card** (asked for: the server runs other programs, and the model left them 2 to 3 GB). `ram = 17` in the
   settings; default 0, as before. Branch `ssd`. Files: `src/gpu/cache.rs` (`want_long`, `take`, optional card, layers left out),

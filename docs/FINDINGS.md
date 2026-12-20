@@ -311,6 +311,16 @@ Its SSD reads 1.3 GB/s. 3988 tokens read, 300 written, second round; the same bi
 - Small blocks read the same experts from the SSD more often: 47 GB for this text at 512, 28 at 1024, 14 at 2048.
 - In a chat through the server writing lost more (23.6 to 20.3, one prompt each) than on the benchmark text.
 
+## Muse Glimmer 1.5, a dense 30B model (2026-12-20)
+
+- **Memory sets the pace**: one token's pass reads 13.4 GB and takes 91 ms (about 150 GB/s). Twelve tokens take about 110 to 120 ms, sixteen 125 to 140, thirty-two
+  240. So a pass should check as many guesses as are likely enough, and a chain of them is not the best shape: a tree by likelihood is.
+- The drafter's own likelihoods are close to what happens (guesses it gave 0.35 were right 0.3 to 0.4 of the time, 0.98 about 0.93), so they can decide the tree's size.
+- Tokens a pass: story 2.6, explanation 3.9, code 6.6, a logic puzzle 8.2. A draft costs 21 ms.
+- Copying what followed the same tokens earlier in the chat: printing a file again with a name changed took 23 passes instead of 30 for 400 tokens; other prompts are unchanged.
+- Heat: the same 700 tokens took 25.6, 26.5 and 32.2 s in runs close together. Fewer threads did not help.
+- Fetching weights ahead by hand made passes of 8 and more vectors slower; the processor's own fetching is better.
+
 ## Ideas not tried
 
 - The server: a higher `ttm.pages_limit` (a boot setting) would let the chip share the experts of all layers: by calculation 160 to 170 tokens a second. That memory
