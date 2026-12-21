@@ -61,6 +61,30 @@ impl Pixmap {
         let rgb: Vec<u8> = cur.iter().map(|&v| clip8(v + 0.5)).collect();
         Pixmap { w, h, rgb }
     }
+    /// As a PNG file, not compressed.
+    pub fn png(&self) -> Vec<u8> {
+        let raw: Vec<u8> = self.rgb.chunks(self.w * 3).flat_map(|r| std::iter::once(&0u8).chain(r)).copied().collect();
+        let (mut z, n) = (vec![0x78, 1], raw.chunks(65535).len());
+        for (i, c) in raw.chunks(65535).enumerate() {
+            z.push((i + 1 == n) as u8);
+            z.extend((c.len() as u16).to_le_bytes());
+            z.extend((!(c.len() as u16)).to_le_bytes());
+            z.extend(c);
+        }
+        z.extend(adler32(&raw).to_be_bytes());
+        let mut o = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut part = |name: &[u8], d: &[u8]| {
+            let x = [name, d].concat();
+            o.extend((d.len() as u32).to_be_bytes());
+            o.extend(&x);
+            o.extend(crc32(&x).to_be_bytes());
+        };
+        let size = [(self.w as u32).to_be_bytes(), (self.h as u32).to_be_bytes()].concat();
+        part(b"IHDR", &[&size[..], &[8, 2, 0, 0, 0]].concat());
+        part(b"IDAT", &z);
+        part(b"IEND", &[]);
+        o
+    }
 }
 
 /// clip8 from resize_pillow: an already rounded value clamped to the 8-bit range (a NaN falls to 0).
@@ -1657,6 +1681,11 @@ mod tests {
             n += 1;
         }
         assert!(n >= 10);
+    }
+    #[test]
+    fn a_written_png_reads_back() {
+        let p = Pixmap { w: 211, h: 150, rgb: (0..211 * 150 * 3).map(|i| (i * 7 % 251) as u8).collect() };
+        assert_eq!(decode(&p.png()).unwrap(), p);
     }
     #[test]
     fn base64_in_both_alphabets() {

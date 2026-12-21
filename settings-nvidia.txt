@@ -39,3 +39,11 @@ block = 2048
 
 # The graphics card: remove the # from the next line to do without it.
 # card = off
+
+# Pictures on request ("create an image of ..."), made by stable-diffusion.cpp while the model is out of memory: a folder for each image model
+# (its .gguf, a qwen....gguf and a .safetensors decoder), the program sd-cli, the card's name in `sd-cli --list-devices`, and where pictures are kept.
+# klein = /path/to/FLUX.2-klein-4B
+# zimage = /path/to/Z-Image-Turbo
+# sd = /path/to/sd-cli
+# sddevice = Vulkan1
+# pictures = /path/to/pictures

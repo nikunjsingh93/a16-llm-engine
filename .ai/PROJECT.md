@@ -37,6 +37,7 @@ Since 2026-12-20 the Zenbook also runs a second language model, Muse Glimmer 1.5
 | `src/glimmer.rs`, `q4.rs`, `bfatt.rs` | Muse Glimmer 1.5 (ARM only): the forward pass; its 4-bit products; its attention in bf16 |
 | `src/dflash.rs`, `glimrun.rs` | its drafter; reading, the tree of guesses, writing, `a16 glimmer` |
 | `src/glimchat.rs`, `glimeye.rs` | its chat format and side of the server; its vision tower |
+| `src/gate.rs`, `paint.rs` | the launcher; pictures on request through stable-diffusion.cpp |
 | `src/load.rs`, `gguf.rs` | weights into this engine's layout; the GGUF reader |
 | `src/pool.rs`, `sys.rs`, `linux.rs` | pinned threads and barriers; Windows calls; the same for Linux |
 | `src/arm`, `src/x86` | the kernels of `kern`, `attn`, `delta` and `vision` for each processor, under the same names |
@@ -77,6 +78,16 @@ the server's HTTP side and the vision tiles with Qwen4, but no kernel was change
   without rounding. Expected: `dump` with step 1, 3, 7, 20 and 32 the same bytes; the same "first ids" hash for any `guesses`.
   Against llama.cpp on 512 positions: exact 508 the same best token, this engine 493 (KL to the exact one 0.008).
 - Tried, no gain: fetching strips ahead in `few` (slower from 8 vectors on), work items of 16 or 32 rows, 14, 16 or 17 threads.
+
+**Pictures through the launcher** (asked for on 2026-12-21; `src/paint.rs`, `picture` in `src/gate.rs`; off unless `klein` or `zimage` is set). The launcher
+reads each chat request; if the last user message asks for a picture (fixed phrases, no model: `want`), it ends the engine once it is idle, holds its lock so
+that nothing loads meanwhile, and runs `sd-cli`. Size, shape and model's name are taken out of the prompt. The reply is a chat reply with
+`![picture](<host>/images/<32 hex>.png)`, steps as `reasoning_content`. The link needs no key (its name cannot be guessed). A later "make it ..." finds the link
+in the history; only Klein edits. JoltDesk depends on this format. `sd-cli` takes `-p <text>`, not `--prompt=`.
+Default 1024 with a 3:2 shape. Measured on the laptops (T2000 4 GB, Vulkan, Q4_K files, 3:2 unless said): Klein 512 in 21 s (42 with the files not in
+memory yet), 1024 in 81 s, 1536 in 233 s, 1792 in 350 s; an edit at 1024 in 157 to 190 s; Z-Image 1024 in 194 s, 1536 in 549 s. 2048 does not fit (its
+attention needs 3.9 GB; `--attn-type flash` changes nothing), so `MOST` is 1792 for the picture and its inputs together; inputs are shrunk to 1024.
+`sd-cli` ends a step's line with ESC[K and sends the line break only with the next step.
 
 **Local Image Studio**, the owner's image app that uses `a16 draw`, is in its own public repository,
 `nikunjsingh93/local-image-studio` (since 2026-12-15): `studio.py` (the server, its sd-cli scripts), `assets/` (the page, the

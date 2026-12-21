@@ -7,7 +7,7 @@ const TOOLS_HEAD: &str = "# Tools\n\nYou may call one or more functions to assis
 const TOOLS_TAIL: &str = "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>";
 
 /// What JoltDesk adds to the last message only: the note is gone from it in the next request.
-const NOTE: &str = "<bolt_permission_state>";
+pub const NOTE: &str = "<bolt_permission_state>";
 
 pub struct Marks {
     pub start: u32,

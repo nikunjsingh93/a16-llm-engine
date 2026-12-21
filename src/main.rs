@@ -35,6 +35,7 @@ mod lora;
 mod model;
 #[cfg(target_arch = "aarch64")]
 mod npy;
+mod paint;
 mod pool;
 #[cfg(target_arch = "aarch64")]
 mod q4;
@@ -94,11 +95,11 @@ fn settings(text: &str) -> Result<Vec<(String, String)>, String> {
             "idle" => 0..=86400,
             "ram" => 0..=1024,
             "heat" => 0..=110,
-            "mmproj" | "host" | "key" | "card" | "page" => {
+            "mmproj" | "host" | "key" | "card" | "page" | "klein" | "zimage" | "sd" | "sddevice" | "pictures" => {
                 o.push((k, v.to_string()));
                 continue;
             }
-            _ => return Err(bad("no such setting (ctx, port, mmproj, most, drafts, guesses, block, pt, dt, host, key, page, idle, card, ram, heat)")),
+            _ => return Err(bad("no such setting (ctx, port, mmproj, most, drafts, guesses, block, pt, dt, host, key, page, idle, card, ram, heat, klein, zimage, sd, sddevice, pictures)")),
         };
         if !number(v).is_some_and(|n| within.contains(&n)) {
             return Err(bad(&format!("this takes a number from {} to {}", within.start(), within.end())));
@@ -244,7 +245,16 @@ fn gate() {
         v
     });
     let most = if eye_file(std::path::Path::new(&model)).is_some() { num("most", 1024).clamp(64, model::CELLS as usize) } else { 0 };
-    let mine = ["port=", "host=", "key=", "page=", "idle=", "follow="];
+    let mine = ["port=", "host=", "key=", "page=", "idle=", "follow=", "klein=", "zimage=", "sd=", "sddevice=", "pictures="];
+    // the image models: a folder for each, and stable-diffusion.cpp's sd-cli
+    let files = |k: &str| arg(k).map(|d| paint::Files::find(std::path::Path::new(&d)).unwrap_or_else(|e| stop(format!("{k}: {e}"))));
+    let (klein, zimage) = (files("klein"), files("zimage"));
+    let paint = (klein.is_some() || zimage.is_some()).then(|| {
+        let need = |k: &str| arg(k).unwrap_or_else(|| stop(format!("pictures need the setting {k} too")));
+        let sd = std::path::PathBuf::from(need("sd"));
+        if !sd.is_file() { stop(format!("sd: no program at {}", sd.display())) }
+        paint::Conf { sd, device: arg("sddevice"), klein, zimage, out: need("pictures").into() }
+    });
     let rest = std::env::args().skip(3).filter(|a| !mine.iter().any(|m| a.starts_with(m)));
     gate::run(gate::Conf {
         host: arg("host").unwrap_or("127.0.0.1".into()),
@@ -254,6 +264,7 @@ fn gate() {
         idle: std::time::Duration::from_secs(num("idle", 600) as u64),
         models: serve::models(num("ctx", 32768), most),
         args: ["serve".to_string(), model].into_iter().chain(rest).collect(),
+        paint,
     })
 }
 fn main() {

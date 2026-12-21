@@ -21,7 +21,8 @@ pub struct About {
     /// the size a picture is read at
     pub fit: fn(usize, usize, usize) -> (usize, usize),
 }
-const QWEN: About = About { name: "qwen4-35b-a3b", title: "Qwen4 35B", efforts: &["low", "high", "xhigh"], top_k: 20.0, fit: vision::fit };
+pub const NAME: &str = "qwen4-35b-a3b";
+const QWEN: About = About { name: NAME, title: "Qwen4 35B", efforts: &["low", "high", "xhigh"], top_k: 20.0, fit: vision::fit };
 pub static ABOUT: std::sync::OnceLock<About> = std::sync::OnceLock::new();
 fn about() -> &'static About {
     ABOUT.get_or_init(|| QWEN)
@@ -315,7 +316,7 @@ pub fn models(ctx: usize, most: usize) -> String {
     l.text(false)
 }
 /// Whether the client hung up. (A reply that is not streamed writes nothing until its end, so nothing else would tell.)
-fn gone(w: &TcpStream) -> bool {
+pub fn gone(w: &TcpStream) -> bool {
     let _ = w.set_nonblocking(true);
     let g = matches!(w.peek(&mut [0]), Ok(0)) || w.take_error().is_ok_and(|e| e.is_some());
     let _ = w.set_nonblocking(false);

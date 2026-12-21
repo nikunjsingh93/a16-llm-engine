@@ -2,8 +2,8 @@
 
 ## Last Updated
 
-Date: 2026-12-20
-Agent: Claude Code (Opus 5.5)
+Date: 2026-12-21
+Agent: Claude Code (Opus 5.6)
 
 ## Current State
 
@@ -18,6 +18,16 @@ The version for Linux laptops with a 4 GB NVIDIA card is in `main` too (merged 2
 service `a16`, in place of a llama.cpp launcher (`models-launcher`, disabled), with its settings in a file outside the repository.
 
 ## Recently Completed
+
+- 2026-12-21: **pictures through the launcher** (asked for: FLUX.2 Klein and Z-Image-Turbo from the laptops' Qwen4 API). New `src/paint.rs`; changed `src/gate.rs`,
+  `src/main.rs` (settings `klein`, `zimage`, `sd`, `sddevice`, `pictures`), `src/image.rs` (`png`), `settings-nvidia.txt`, README; how it works and times: PROJECT.md.
+  No kernel or forward pass changed; `accuracy.sh` was not run. `cargo test --release` 19 pass on Windows and on both NVIDIA laptops.
+  Installed on both (the program and settings before are beside them as `.before-pictures`), with the image models in a folder each beside the Qwen4 model's.
+  Checked there through the server: Qwen4's greedy reply the same bytes before and after, unloaded for a picture and loaded again; pictures of both models; edits of the last
+  picture and of an attached one; the steps with the time left. First Qwen4 reply after a picture: 27 to 48 s on the Dell, 42 to 115 s on the P1 (16 GB).
+  Built on the Zenbook for Linux: Rust's `x86_64-unknown-linux-gnu` library, `rust-lld` and the Dell's own glibc files (`-Ctarget-cpu=x86-64-v3`); no compiler is on the laptops.
+  Not tested: through the owner's reverse proxy (the link uses its `Host` and `X-Forwarded-Proto`), JoltDesk (its side is done in its own repository), the Ryzen server with this build.
+  Known: pictures are never deleted; a coding chat's "make it ..." right after a picture is taken for an edit.
 
 - 2026-12-20, evening: **Muse Glimmer in Bolt (JoltDesk) was slow** (asked to check). From Bolt's own timings: thinking set to xhigh (4k to 7k tokens
   of thinking a turn), and each turn read again everything from about 150 tokens before the last prompt's end, the reply just written included (37 s, then

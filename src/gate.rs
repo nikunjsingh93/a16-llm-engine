@@ -2,13 +2,16 @@
 //! one it ends the engine, whose memory (about 25 GB) is free again at once.
 //!
 //! It may listen to other machines, and then every request needs a key. The engine behind it listens to this one only.
-use crate::json::{obj, s};
+//!
+//! Where image models are set up, it answers messages that ask for a picture itself (paint.rs), with the engine unloaded meanwhile.
+use crate::json::{J, obj, s};
+use crate::{paint, serve};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicUsize, Ordering::*};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub struct Conf {
     pub host: String,
@@ -23,6 +26,8 @@ pub struct Conf {
     pub models: String,
     /// the engine's own command line, but for its port
     pub args: Vec<String>,
+    /// the image models, if any are set up
+    pub paint: Option<paint::Conf>,
 }
 struct Kid {
     c: Child,
@@ -122,6 +127,25 @@ impl Gate {
         }
         true
     }
+    /// Ends the engine once nobody uses it, and keeps it from loading while the guard is held; None: the client left meanwhile.
+    fn alone(&self, w: &TcpStream) -> Option<MutexGuard<'_, Option<Kid>>> {
+        loop {
+            if let Ok(mut k) = self.kid.try_lock() {
+                if self.busy.load(Acquire) == 0 {
+                    if let Some(mut x) = k.take() {
+                        let _ = x.c.kill();
+                        let _ = x.c.wait();
+                        println!("unloaded the model: a picture was asked for");
+                    }
+                    return Some(k);
+                }
+            }
+            if serve::gone(w) {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
     fn loaded(&self) -> bool {
         self.kid.try_lock().is_ok_and(|k| k.is_some())
     }
@@ -218,6 +242,14 @@ fn conn(g: &Gate, mut w: TcpStream) -> std::io::Result<()> {
         ("GET", "/" | "/index.html") if g.c.page => return send(&mut w, "200 OK", "text/html; charset=utf-8", include_bytes!("page.html")),
         ("GET", "/" | "/index.html") => return fail(&mut w, "404 Not Found", "not found"),
         ("GET", "/health" | "/v1/health") => return send(&mut w, "200 OK", "application/json", b"{\"status\":\"ok\"}"),
+        // a picture's name is its key: nobody can guess it, and a page's <img> sends no other
+        ("GET", p) if p.starts_with("/images/") && g.c.paint.is_some() => {
+            let id = p[8..].strip_suffix(".png").filter(|x| paint::is_id(x));
+            return match id.and_then(|x| std::fs::read(g.c.paint.as_ref().unwrap().out.join(format!("{x}.png"))).ok()) {
+                Some(b) => send(&mut w, "200 OK", "image/png", &b),
+                None => fail(&mut w, "404 Not Found", "no such picture"),
+            };
+        }
         _ => {}
     }
     if g.c.keys.is_empty() {
@@ -253,6 +285,24 @@ fn conn(g: &Gate, mut w: TcpStream) -> std::io::Result<()> {
             if get("expect").is_some() {
                 w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
             }
+            let mut rest = rest;
+            if let Some(p) = &g.c.paint {
+                // (read whole, to see what it asks for)
+                let n = get("content-length").and_then(|x| x.parse::<usize>().ok()).unwrap_or(0);
+                if n > 256 << 20 {
+                    return fail(&mut w, "413 Payload Too Large", "a request may take 256 MB");
+                }
+                let more = n.saturating_sub(rest.len());
+                if (&mut w).take(more as u64).read_to_end(&mut rest)? < more {
+                    return Ok(());
+                }
+                let q = std::str::from_utf8(&rest).ok().and_then(J::parse).unwrap_or(J::Null);
+                if let Some(x) = paint::want(q.get("messages").arr()) {
+                    let proto = get("x-forwarded-proto").filter(|x| *x == "https").unwrap_or("http");
+                    let at = format!("{proto}://{}", get("host").unwrap_or("127.0.0.1"));
+                    return picture(g, w, p, &x, &at, q.get("stream").bool() == Some(true));
+                }
+            }
             let (port, _busy) = match g.up() {
                 Ok(x) => x,
                 Err(e) => {
@@ -279,6 +329,64 @@ fn conn(g: &Gate, mut w: TcpStream) -> std::io::Result<()> {
         _ => fail(&mut w, "404 Not Found", "no such address: this server has /v1/chat/completions and /v1/models"),
     }
 }
+/// Makes a picture and answers as the engine would: a chat reply with a link to it; its steps come as thinking.
+fn picture(g: &Gate, mut w: TcpStream, c: &paint::Conf, q: &paint::Want, at: &str, stream: bool) -> std::io::Result<()> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let whole = |kind: &str, part: &str, d: J, why: J| {
+        let c = obj([("index", J::Num(0.0)), (part, d), ("finish_reason", why)]);
+        let n = J::Num(0.0);
+        let mut o = vec![("id", s(&format!("chatcmpl-{:x}", now.as_nanos()))), ("object", s(kind)), ("created", J::Num(now.as_secs() as f64))];
+        o.extend([("model", s(serve::NAME)), ("choices", J::Arr(vec![c.clone()]))]);
+        if *c.get("finish_reason") != J::Null {
+            o.push(("usage", obj([("prompt_tokens", n.clone()), ("completion_tokens", n.clone()), ("total_tokens", n)])));
+        }
+        J::Obj(o.into_iter().map(|(k, v)| (k.to_string(), v)).collect()).text(false)
+    };
+    let chunk = |k: &str, t: &str| format!("data: {}\n\n", whole("chat.completion.chunk", "delta", obj([(k, s(t))]), J::Null));
+    if stream {
+        write!(w, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n{CORS}Connection: close\r\n\r\n")?;
+        w.write_all(chunk("role", "assistant").as_bytes())?;
+        w.write_all(chunk("reasoning_content", if q.edit { "Editing the picture.\n" } else { "Making the picture.\n" }).as_bytes())?;
+    }
+    let r = {
+        let Some(_k) = g.alone(&w) else { return Ok(()) };
+        let (mut beat, mut stepped) = (Instant::now(), None::<Instant>);
+        paint::make(c, q, &mut |step| {
+            let t = match step {
+                Some((a, b)) => {
+                    // (the first step's time has the loading in it; turning the result into a picture takes about as long as a step)
+                    let left = stepped.replace(Instant::now()).map(|t| t.elapsed().as_secs_f64() * (b - a.min(b) + 1) as f64);
+                    let left = left.map_or(String::new(), |s| format!(", about {:.0} s left", (s / 5.0).ceil() * 5.0));
+                    chunk("reasoning_content", &format!("Step {a} of {b}{left}\n"))
+                }
+                // (a comment line, so that nothing on the way takes the connection for dead)
+                None if beat.elapsed().as_secs() >= 5 => ":\n\n".to_string(),
+                None => return !serve::gone(&w),
+            };
+            beat = Instant::now();
+            if stream { (&w).write_all(t.as_bytes()).is_ok() } else { !serve::gone(&w) }
+        })
+    };
+    let m = match r {
+        Ok(Some(m)) => format!("![picture]({at}/images/{}.png)\n\n{}", m.id, m.about),
+        Ok(None) => return Ok(()),
+        Err(e) if stream => {
+            println!("no picture: {e}");
+            let e = obj([("error", obj([("message", s(&e)), ("type", s("server_error"))]))]);
+            return write!(w, "data: {}\n\n", e.text(false));
+        }
+        Err(e) => {
+            println!("no picture: {e}");
+            return fail(&mut w, "500 Internal Server Error", &e);
+        }
+    };
+    if stream {
+        let end = whole("chat.completion.chunk", "delta", obj([]), s("stop"));
+        return write!(w, "{}data: {end}\n\ndata: [DONE]\n\n", chunk("content", &m));
+    }
+    let m = obj([("role", s("assistant")), ("content", s(&m))]);
+    send(&mut w, "200 OK", "application/json", whole("chat.completion", "message", m, s("stop")).as_bytes())
+}
 /// The engine's answer to the client, as it comes.
 fn relay(k: &mut TcpStream, w: &mut TcpStream) -> std::io::Result<()> {
     let Some((h, rest)) = head(k)? else {
@@ -303,7 +411,7 @@ mod tests {
     fn doors() {
         let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = l.local_addr().unwrap().port();
-        let c = Conf { host: "127.0.0.1".into(), port, keys: vec!["abc".into()], page: true, idle: Duration::ZERO, models: "{\"object\":\"model\"}".into(), args: vec![] };
+        let c = Conf { host: "127.0.0.1".into(), port, keys: vec!["abc".into()], page: true, idle: Duration::ZERO, models: "{\"object\":\"model\"}".into(), args: vec![], paint: None };
         let g = Arc::new(Gate { c, kid: Mutex::new(None), busy: AtomicUsize::new(0), last: Mutex::new(Instant::now()) });
         std::thread::spawn(move || for s in l.incoming().flatten() { let _ = conn(&g, s); });
         let is = |t: &str, code: &str| {
@@ -330,7 +438,7 @@ mod tests {
     fn no_page() {
         let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = l.local_addr().unwrap().port();
-        let c = Conf { host: "127.0.0.1".into(), port, keys: vec!["abc".into()], page: false, idle: Duration::ZERO, models: "{\"object\":\"model\"}".into(), args: vec![] };
+        let c = Conf { host: "127.0.0.1".into(), port, keys: vec!["abc".into()], page: false, idle: Duration::ZERO, models: "{\"object\":\"model\"}".into(), args: vec![], paint: None };
         let g = Arc::new(Gate { c, kid: Mutex::new(None), busy: AtomicUsize::new(0), last: Mutex::new(Instant::now()) });
         std::thread::spawn(move || for s in l.incoming().flatten() { let _ = conn(&g, s); });
         let code = |t: &str| ask(port, t)[9..12].to_string();
