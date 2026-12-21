@@ -9,6 +9,8 @@ It has a local server with a chat page and an OpenAI-style API. Since 2026-12-13
 and since 2026-12-14 on Linux laptops with a 4 GB NVIDIA card (ThinkPad P1, 16 GB). On the server the processor's built-in graphics (Radeon, through
 Vulkan) helps reading. Since 2026-12-14 it also runs the image transformer of Ideogram 4.6 dev on the Zenbook, and since 2026-12-16 Z-Image-Turbo's (`a16 draw`, below).
 Since 2026-12-20 the Zenbook also runs a second language model, Muse Glimmer 1.5 30B ("Muse Glimmer", below).
+Since 2026-12-21 the launcher on the two NVIDIA laptops (ThinkPad P1; Dell Precision 5550, 32 GB) also makes and edits pictures, with stable-diffusion.cpp
+("Pictures through the launcher", below).
 
 ## Technology Stack
 
@@ -83,7 +85,8 @@ the server's HTTP side and the vision tiles with Qwen4, but no kernel was change
 reads each chat request; if the last user message asks for a picture (fixed phrases, no model: `want`), it ends the engine once it is idle, holds its lock so
 that nothing loads meanwhile, and runs `sd-cli`. Size, shape and model's name are taken out of the prompt. The reply is a chat reply with
 `![picture](<host>/images/<32 hex>.png)`, steps as `reasoning_content`. The link needs no key (its name cannot be guessed). A later "make it ..." finds the link
-in the history; only Klein edits. JoltDesk depends on this format. `sd-cli` takes `-p <text>`, not `--prompt=`.
+in the history; only Klein edits. JoltDesk depends on this format,
+and on the lines `Step 2 of 4, about 40 s left` (no time after the first step; before it `Making the picture.` or `Editing the picture.`). `sd-cli` takes `-p <text>`, not `--prompt=`.
 Default 1024 with a 3:2 shape. Measured on the laptops (T2000 4 GB, Vulkan, Q4_K files, 3:2 unless said): Klein 512 in 21 s (42 with the files not in
 memory yet), 1024 in 81 s, 1536 in 233 s, 1792 in 350 s; an edit at 1024 in 157 to 190 s; Z-Image 1024 in 194 s, 1536 in 549 s. 2048 does not fit (its
 attention needs 3.9 GB; `--attn-type flash` changes nothing), so `MOST` is 1792 for the picture and its inputs together; inputs are shrunk to 1024.
@@ -258,6 +261,12 @@ hardware (Vulkan 1.3). `card=off` leaves it out. It only works on passes of 32 t
 
 - Install: Rust and the Visual Studio C++ build tools for ARM64
 - Build: `cargo build --release`; the reference: `cd tools/exact && cargo build --release`
+- Build for the Linux laptops on Windows (they have no Rust): `rustup target add x86_64-unknown-linux-gnu`; copy from a laptop into one folder `Scrt1.o`, `crti.o`, `crtn.o`,
+  `libc.so.6`, `libm.so.6`, `libmvec.so.1`, `ld-linux-x86-64.so.2`, `libgcc_s.so.1`, `libc_nonshared.a`, the empty `libpthread.a`, `libdl.a`, `librt.a`, `libutil.a`, and gcc's
+  `crtbeginS.o`, `crtendS.o`; make `libgcc_s.so` (a copy), `libc.so` (`GROUP ( libc.so.6 libc_nonshared.a AS_NEEDED ( ld-linux-x86-64.so.2 ) )`) and `libm.so` likewise. The linker is
+  the toolchain's `rust-lld` (`CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER`), with `RUSTFLAGS`: `-Ctarget-cpu=x86-64-v3 -Clinker-flavor=ld.lld -Cstrip=symbols`, and as link
+  arguments `-L<folder>`, `-dynamic-linker /lib64/ld-linux-x86-64.so.2` and the five `.o` files. Use the older glibc of the two (the Dell's 2.43).
+  Tests: `cargo test --no-run` the same way; the picture tests look for `tests/pictures` under the Windows path of the build, so make a link of that name to `.` there.
 - Start: `.\start.cmd`, then http://127.0.0.1:8190
 - Test: `cargo test --release`, `target/release/a16.exe pool`, `bash scripts/accuracy.sh`; with the server running
   `python scripts/api.py`, `python scripts/longchat.py` and `python scripts/pictures.py`

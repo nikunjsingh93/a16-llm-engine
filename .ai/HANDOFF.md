@@ -15,7 +15,8 @@ The same engine also runs on an x86-64 Linux server, behind a launcher, and is i
 reading (branch `radeon`, merged).
 
 The version for Linux laptops with a 4 GB NVIDIA card is in `main` too (merged 2026-12-14). On the owner's ThinkPad P1 it runs at boot as the user
-service `a16`, in place of a llama.cpp launcher (`models-launcher`, disabled), with its settings in a file outside the repository.
+service `a16`, in place of a llama.cpp launcher (`models-launcher`, disabled), with its settings in a file outside the repository. The Dell runs it the same way.
+Both run the build of 2026-12-21 (`eae43d2`), whose launcher also makes and edits pictures on request (FLUX.2 Klein, Z-Image-Turbo).
 
 ## Recently Completed
 
@@ -237,7 +238,9 @@ None. Branch `npu` is finished as a trial and not meant to be merged as it is.
 
 ## Known Issues
 
-No known bugs. Not tested: battery power, other Qwen4-35B-A3B files, many clients at once. Accuracy on text is slightly below
+Pictures through the launcher: a message that starts with "make", "add", "change" and the like right after a picture is taken for an edit, also in a coding chat; "again" or
+a question about the picture goes to Qwen4, which sees only the link; pictures are never deleted; Klein misspells longer lettering at 1024 and may leave out part of an edit.
+Otherwise no known bugs. Not tested: battery power, other Qwen4-35B-A3B files, many clients at once. Accuracy on text is slightly below
 ToRc's (KL 0.096 against 0.079 on short text, 0.086 against 0.064 past position 3,000).
 
 ## Verification, the server's Radeon (2026-12-14)
@@ -335,6 +338,7 @@ Earlier in the same session, with the same engine code:
 
 ## Next Steps
 
+- Pictures: once JoltDesk shows them (its own repository), try one from there and one through the owner's reverse proxy, and see that the link has the public address and https.
 - The NVIDIA version on the second laptop (done 2026-12-18, above): if the owner wants, a lower clock (`max_perf_pct`) there instead of
   `heat=0`, and compare speed and temperature; a picture through the server there was not tried. On the P1 the owner made the lower clock permanent. It runs the v0.1.0 zip's build (checked with `accuracy.sh`, 2026-12-15).
 0. On the server: a chat that fills 64k (53k left 2.4 GB free), and, only if the owner wants it, a higher `ttm.pages_limit` (FINDINGS, ideas).
@@ -354,5 +358,6 @@ Earlier in the same session, with the same engine code:
 - Stage files by name, not `git add -A`: untracked `bench/`, `engine/`, `probe/` and `tok/` folders (early copies and test scripts) may
   lie in the owner's clone. They are not part of the project, and some hold machine paths.
 - The model files are not in the repository; they can lie in its folder (see PROJECT.md).
-- `scripts/accuracy.sh` makes its references on the first run (about 10 minutes) in `target/check`, about 3.6 GB with the dumps.
+- `scripts/accuracy.sh` makes its references on the first run (about 10 minutes) in `target/check`: about 1.1 GB, which stays. A run
+  writes 2.3 GB more of dumps and removes them when 1, 3 and 4 a pass give the same bits.
 - `scripts/compare.sh` needs the model converted to ToRc's format (36 GB).

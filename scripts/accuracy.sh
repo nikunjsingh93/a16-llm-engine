@@ -13,7 +13,9 @@ for s in 1 3 4; do
   "$A16" run "$A16_MODEL" tokens=$TOK/p4k.i32 n=3600 from=3000 step=$s dump="$WORK/x$s.f32" >/dev/null
   echo "long text, $s a pass: $("$A16" kl $TOK/p4k_tail.i32 "$WORK/long.f32" "$WORK/x$s.f32")"
 done
-cmp "$WORK/x1.f32" "$WORK/x3.f32" && cmp "$WORK/x1.f32" "$WORK/x4.f32" && echo "1, 3 and 4 a pass: the same bits"
+# The dumps of this run are 600 MB each: they are kept only if the passes differ, to be looked at.
+cmp "$WORK/x1.f32" "$WORK/x3.f32" && cmp "$WORK/x1.f32" "$WORK/x4.f32" && echo "1, 3 and 4 a pass: the same bits" &&
+  rm -f "$WORK/x.f32" "$WORK/x1.f32" "$WORK/x3.f32" "$WORK/x4.f32"
 for d in 0 1 3; do
   echo "drafts $d: $("$A16" run "$A16_MODEL" tokens=$TOK/p4k.i32 rounds=1 gen=320 drafts=$d show=1 | grep "first 300\|wrote" | tr '\n' ' ')"
 done
