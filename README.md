@@ -156,9 +156,10 @@ cargo build --release
 engine after `idle` seconds without one (600), which frees its memory. `POST /models/load` and `/models/unload` do it by hand.
 `/v1/models` says which state it is in.
 
-The launcher can also make pictures, with [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) and FLUX.2 Klein 4B or Z-Image-Turbo (a card with 4 GB is enough; see
-the end of `settings-nvidia.txt`). Ask in a chat: "Create an image of a red boat, 512, 16:9", "Use z image to create a picture of ...", then "make it night". It unloads the
-model meanwhile and answers with a link to the picture. Without a size and shape: 1024 and 3:2; at most 1792.
+The launcher can also make pictures, with [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) and FLUX.2 Klein 4B, FLUX.3 Klein or Z-Image-Turbo (a card with 4 GB is enough; see
+the end of `settings-nvidia.txt`). Ask in a chat: "Create an image of a red boat, 512, 16:9", "Use flux 3 to create a picture of ..." (or klein, or z image), then "make it night". It unloads the
+model meanwhile and answers with a link to the picture. Without a size and shape: 1024 and 3:2; at most 1792 ("2k": the longer side
+2048). With Real-ESRGAN's weights (`upscaler`), "make it 2k", "upscale it" (4k) or "upscale 2x" makes a finished picture larger, up to four times.
 
 It listens on that machine only, unless `host = 0.0.0.0` and `key = <file with an API key>` are set. Then clients send the key as OpenAI's do
 (`Authorization: Bearer ...`), and the chat page asks for it once. The key travels unencrypted over plain HTTP: on a network you

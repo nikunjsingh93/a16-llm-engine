@@ -81,15 +81,22 @@ the server's HTTP side and the vision tiles with Qwen4, but no kernel was change
   Against llama.cpp on 512 positions: exact 508 the same best token, this engine 493 (KL to the exact one 0.008).
 - Tried, no gain: fetching strips ahead in `few` (slower from 8 vectors on), work items of 16 or 32 rows, 14, 16 or 17 threads.
 
-**Pictures through the launcher** (asked for on 2026-12-21; `src/paint.rs`, `picture` in `src/gate.rs`; off unless `klein` or `zimage` is set). The launcher
+**Pictures through the launcher** (asked for on 2026-12-21; `src/paint.rs`, `picture` in `src/gate.rs`; off unless `klein`, `flux3` or `zimage` is set). The launcher
 reads each chat request; if the last user message asks for a picture (fixed phrases, no model: `want`), it ends the engine once it is idle, holds its lock so
 that nothing loads meanwhile, and runs `sd-cli`. Size, shape and model's name are taken out of the prompt. The reply is a chat reply with
 `![picture](<host>/images/<32 hex>.png)`, steps as `reasoning_content`. The link needs no key (its name cannot be guessed). A later "make it ..." finds the link
-in the history; only Klein edits. JoltDesk depends on this format,
+in the history; FLUX.2 Klein edits unless FLUX.3 is asked for ("use flux 3"), Z-Image cannot. JoltDesk depends on this format,
 and on the lines `Step 2 of 4, about 40 s left` (no time after the first step; before it `Making the picture.` or `Editing the picture.`). `sd-cli` takes `-p <text>`, not `--prompt=`.
 Default 1024 with a 3:2 shape. Measured on the laptops (T2000 4 GB, Vulkan, Q4_K files, 3:2 unless said): Klein 512 in 21 s (42 with the files not in
 memory yet), 1024 in 81 s, 1536 in 233 s, 1792 in 350 s; an edit at 1024 in 157 to 190 s; Z-Image 1024 in 194 s, 1536 in 549 s. 2048 does not fit (its
 attention needs 3.9 GB; `--attn-type flash` changes nothing), so `MOST` is 1792 for the picture and its inputs together; inputs are shrunk to 1024.
+**FLUX.3 Klein** (2026-12-22; Q4_K, 5.6B, Qwen3-VL 4B as text model, FLUX.2's decoder, 16 steps, 3.4 GB of the card, 6 to 7 GB of memory): 512 in 51 to 55 s, 1024 in 276 s,
+1536 in 888 s, an edit at 512 in 105 to 113 s, at 1024 x 1024 in 684 s (FLUX.2 Klein: 157 s, as good). Better light and skin than the other two; words right at 1024, with some
+nonsense in small print. So FLUX.2 Klein stays the default. A picture is given up after 45 minutes (`MINUTES`).
+**Larger pictures** (`enlarge`, setting `upscaler`: RealESRGAN_x4plus.pth, `sd-cli -M upscale`, crashes with the Zenbook's OpenCL): always four times, of at most 2048, then shrunk
+to the size asked for; a shrunk one is written as an uncompressed PNG (2048 x 1365: 8 MB, 3840 x 2560: 29 MB). From 512: 23 s, from 1024: 95 s, from 2048 (the most): 265 s; at 4k small things look painted. Its tiles are told as ten steps.
+Without the setting, "make it 2k" has Klein redraw it: 342 s, 1808 x 1200, and the colours change. A new picture at 2048 x 1152 with Klein: 199 s.
+Steps count only between `sampling started` and `sample completed`: the decoder's tiles are printed the same way, and may be 16 too.
 `sd-cli` ends a step's line with ESC[K and sends the line break only with the next step.
 
 **Local Image Studio**, the owner's image app that uses `a16 draw`, is in its own public repository,

@@ -43,7 +43,9 @@ block = 2048
 # Pictures on request ("create an image of ..."), made by stable-diffusion.cpp while the model is out of memory: a folder for each image model
 # (its .gguf, a qwen....gguf and a .safetensors decoder), the program sd-cli, the card's name in `sd-cli --list-devices`, and where pictures are kept.
 # klein = /path/to/FLUX.2-klein-4B
+# flux3 = /path/to/FLUX.3-klein
 # zimage = /path/to/Z-Image-Turbo
+# upscaler = /path/to/RealESRGAN_x4plus.pth
 # sd = /path/to/sd-cli
 # sddevice = Vulkan1
 # pictures = /path/to/pictures

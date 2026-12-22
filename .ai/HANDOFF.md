@@ -2,7 +2,7 @@
 
 ## Last Updated
 
-Date: 2026-12-21
+Date: 2026-12-22
 Agent: Claude Code (Opus 5.6)
 
 ## Current State
@@ -16,9 +16,14 @@ reading (branch `radeon`, merged).
 
 The version for Linux laptops with a 4 GB NVIDIA card is in `main` too (merged 2026-12-14). On the owner's ThinkPad P1 it runs at boot as the user
 service `a16`, in place of a llama.cpp launcher (`models-launcher`, disabled), with its settings in a file outside the repository. The Dell runs it the same way.
-Both run the build of 2026-12-21 (`eae43d2`), whose launcher also makes and edits pictures on request (FLUX.2 Klein, Z-Image-Turbo).
+Both run the build of 2026-12-22, whose launcher also makes, edits and enlarges pictures on request (FLUX.2 Klein, FLUX.3 Klein, Z-Image-Turbo, Real-ESRGAN).
 
 ## Recently Completed
+
+- 2026-12-22: **FLUX.3 Klein, "2k" and upscaling through the launcher** (asked for). `src/paint.rs` (`Kind::Flux3`, `pick`, `Up`, `enlarge`), `src/main.rs` (settings `flux3`,
+  `upscaler`), `settings-nvidia.txt`, README, AGENTS; times and how it works: PROJECT.md. No kernel or forward pass changed; `accuracy.sh` was not run. `cargo test --release`
+  20 pass on Windows and on both laptops. Installed on both (before: `.before-flux3`). Checked through the server on both: FLUX.3 pictures and edits, FLUX.2 Klein, enlarging, Qwen4's
+  greedy reply the same bytes as before; FLUX.3 at 1536 on the Dell. Not tested: 8k, an attached photo through the upscaler, JoltDesk, the reverse proxy.
 
 - 2026-12-21: **pictures through the launcher** (asked for: FLUX.2 Klein and Z-Image-Turbo from the laptops' Qwen4 API). New `src/paint.rs`; changed `src/gate.rs`,
   `src/main.rs` (settings `klein`, `zimage`, `sd`, `sddevice`, `pictures`), `src/image.rs` (`png`), `settings-nvidia.txt`, README; how it works and times: PROJECT.md.
