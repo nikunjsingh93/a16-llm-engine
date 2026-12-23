@@ -256,6 +256,7 @@ memory holds as many as fit (11.6 GB, about half). Everything below was measured
   Dell: 100 C, then `thermald` holds it to 16 to 18 W and 1.2 to 1.4 GHz. The ThinkPad stays at 15 W and 2.1 GHz unless its board gets too hot (`heat::board` rests before that). Which sensor brings the
   5 W is not known: SEN8 stood at 88 and SEN0 at 83 without it, SEN2 never went over 75 while it was watched. Waiting threads that sleep 5 us at a time instead of spinning gave nothing: 22 against 23.
   So measure from the same heat, and in turns: a run from cold says little about a long reply.
+  In the owner's chat, warm, writing stayed at 16 to 22 from 36,000 to 47,000 tokens of context.
 - **Keys in the computer's memory**: the card read them 16 bytes at a time. With 128 (`keyf`) a one-token pass at 59k went from 54 to 52 ms, a four-token one from
   136 to 128, with the same bits. With the limit at 15 W or more, 59k tokens of context write at 23 to 25, not the 15 measured first.
 - **A trap**: the engine is a process of the launcher's, and once outlived it. Two models then filled the memory, and Linux ended one. Now the engine
