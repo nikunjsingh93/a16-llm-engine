@@ -192,17 +192,19 @@ G void njoin(const int *R_ mine, const float *R_ ms, const int *R_ other, const 
     for (int i = id; i < w / 4; i += 256) { q[(size_t)t * (w / 2) + s * (w / 4) + i] = mine[(size_t)t * (w / 4) + i]; q[(size_t)t * (w / 2) + (1 - s) * (w / 4) + i] = other[(size_t)t * (w / 4) + i]; }
     for (int i = id; i < w / 32; i += 256) { qs[t * (w / 16) + s * (w / 32) + i] = ms[t * (w / 32) + i]; qs[t * (w / 16) + (1 - s) * (w / 32) + i] = os[t * (w / 32) + i]; }
 }
-// big: a token's [8 queries | key | value | index key]. Key and value go to the caches as f16, the index key normed.
+// big: a token's [8 queries | key | value | index key]. Key and value go to the caches as f16, the index key normed. In all
+// three caches a position is `st` bytes after the one before: between them lie the other layers'.
+#define POS(T, p, i) ((T *)((size_t)(p) + (size_t)(i) * st))
 enum { YA = 8 * HD + 2 * HD + 128 };
-G void nkv(const float *R_ big, const float *R_ kw, const float *R_ kb, u16 *R_ K, u16 *R_ V, float *R_ IK, int pos0) {
+G void nkv(const float *R_ big, const float *R_ kw, const float *R_ kb, u16 *R_ K, u16 *R_ V, float *R_ IK, int pos0, int st) {
     __shared__ float sh[8][1];
-    const int t = blockIdx.x, id = threadIdx.x; const size_t p = pos0 + t; const float *b = big + (size_t)t * YA + 8 * HD;
-    K[p * HD + id] = tohalf(b[id]); V[p * HD + id] = tohalf(b[HD + id]);
+    const int t = blockIdx.x, id = threadIdx.x; const int p = pos0 + t; const float *b = big + (size_t)t * YA + 8 * HD;
+    POS(u16, K, p)[id] = tohalf(b[id]); POS(u16, V, p)[id] = tohalf(b[HD + id]);
     const bool on = id < 128; const float x = on ? b[2 * HD + id] : 0; float m[1] = {x};
     sum<1, 8>(m, sh);
     const float d = on ? x - m[0] / 128 : 0; float v[1] = {d * d};
     sum<1, 8>(v, sh);
-    if (on) IK[p * 128 + id] = d / sqrtf(v[0] / 128 + 1e-6f) * kw[id] + kb[id];
+    if (on) POS(float, IK, p)[id] = d / sqrtf(v[0] / 128 + 1e-6f) * kw[id] + kb[id];
 }
 // The index's query before its product: x normed (mean and deviation), as int8; and the weights of its 4 heads. 96 threads.
 G void nln(const float *R_ x, const float *R_ w, const float *R_ b, const float *R_ proj, int *R_ q, float *R_ qs, float *R_ hw) {
@@ -220,10 +222,10 @@ G void nln(const float *R_ x, const float *R_ w, const float *R_ b, const float 
 }
 // F[token][position]: over the 4 heads, the sum of the positive products times the head's weight, as an unsigned number of the
 // same order. A block has 8 tokens and 32 positions.
-G void nscore(const float4 *R_ iq, const float *R_ hw, const float4 *R_ IK, unsigned *R_ F, int fs, int pos0, int n) {
+G void nscore(const float4 *R_ iq, const float *R_ hw, const float4 *R_ IK, unsigned *R_ F, int fs, int pos0, int n, int st) {
     __shared__ float4 P[32][32], Q[8][128];
     const int id = threadIdx.x, p0 = blockIdx.x * 32, t0 = blockIdx.y * 8, p = p0 + id % 32, t = t0 + id / 32;
-    FOR(i, 4) { const int j = i * 256 + id; if (p0 + j / 32 < pos0 + n) P[j / 32][j % 32] = IK[(size_t)p0 * 32 + j]; if (t0 + j / 128 < n) Q[j / 128][j % 128] = iq[(size_t)(t0 + j / 128) * 128 + j % 128]; }
+    FOR(i, 4) { const int j = i * 256 + id; if (p0 + j / 32 < pos0 + n) P[j / 32][j % 32] = POS(const float4, IK, p0 + j / 32)[j % 32]; if (t0 + j / 128 < n) Q[j / 128][j % 128] = iq[(size_t)(t0 + j / 128) * 128 + j % 128]; }
     __syncthreads();
     if (t >= n || p > pos0 + t) return;
     float a[4] = {0, 0, 0, 0}, f = 0;
@@ -256,13 +258,13 @@ G void npick(const unsigned *R_ F, int *R_ sel, int fs, int pos0) {
 }
 // Scores of the 8 queries against a part's 256 positions, 32 a warp: the warp reads a position's 512 bytes at once. And
 // each head's largest.
-G void nkeys(const float *R_ big, const u16 *R_ K, const int *R_ sel, float *R_ W, float *R_ M, int pos0) {
+G void nkeys(const float *R_ big, const u16 *R_ K, const int *R_ sel, float *R_ W, float *R_ M, int pos0, int st) {
     __shared__ float sh[8][8];
     const int t = blockIdx.x, pt = blockIdx.y, id = threadIdx.x, c = id % 32, np = pos0 + t + 1, cnt = min(np, (int)TOP); const float *q = big + (size_t)t * YA; float y[8][8], m[8];
     FOR(h, 8) { m[h] = -1e30f; FOR(i, 8) y[h][i] = q[h * HD + c * 8 + i]; }
     for (int j = 0; j < 32; j++) {
         const int i = pt * PART + id / 32 * 32 + j; if (i >= cnt) break;
-        const uint4 k = ((const uint4 *)(K + (size_t)(np > TOP ? sel[t * TOP + i] : i) * HD))[c]; const unsigned w[4] = {k.x, k.y, k.z, k.w};
+        const uint4 k = POS(const uint4, K, np > TOP ? sel[t * TOP + i] : i)[c]; const unsigned w[4] = {k.x, k.y, k.z, k.w};
         float a[8]; FOR(h, 8) a[h] = 0;
         FOR(e, 4) { const float lo = half((u16)w[e]), hi = half((u16)(w[e] >> 16)); FOR(h, 8) a[h] = fmaf(hi, y[h][e * 2 + 1], fmaf(lo, y[h][e * 2], a[h])); }
         FOR(h, 8) for (int d = 16; d; d >>= 1) a[h] += __shfl_xor_sync(~0u, a[h], d);
@@ -274,13 +276,13 @@ G void nkeys(const float *R_ big, const u16 *R_ K, const int *R_ sel, float *R_ 
     if (id < 8) { float a = sh[0][id]; for (int w = 1; w < 8; w++) a = fmaxf(a, sh[w][id]); M[(t * 8 + pt) * 8 + id] = a; }
 }
 // a part's sums: the weights (not yet divided by their sum), and the values times them
-G void nvals(const u16 *R_ V, const int *R_ sel, const float *R_ W, const float *R_ M, float *R_ PO, float *R_ PS, int pos0) {
+G void nvals(const u16 *R_ V, const int *R_ sel, const float *R_ W, const float *R_ M, float *R_ PO, float *R_ PS, int pos0, int st) {
     __shared__ float sh[8][32][32], sw[8][8];
     const int t = blockIdx.x, pt = blockIdx.y, id = threadIdx.x, c = id % 32, np = pos0 + t + 1, cnt = min(np, (int)TOP); float o[8][8], m[8], s[8];
     FOR(h, 8) { s[h] = 0; m[h] = -1e30f; for (int i = 0; i * PART < cnt; i++) m[h] = fmaxf(m[h], M[(t * 8 + i) * 8 + h]); FOR(i, 8) o[h][i] = 0; }
     for (int j = 0; j < 32; j++) {
         const int i = pt * PART + id / 32 * 32 + j; if (i >= cnt) break;
-        const uint4 k = ((const uint4 *)(V + (size_t)(np > TOP ? sel[t * TOP + i] : i) * HD))[c]; const unsigned w[4] = {k.x, k.y, k.z, k.w};
+        const uint4 k = POS(const uint4, V, np > TOP ? sel[t * TOP + i] : i)[c]; const unsigned w[4] = {k.x, k.y, k.z, k.w};
         float x[8]; FOR(e, 4) { x[e * 2] = half((u16)w[e]); x[e * 2 + 1] = half((u16)(w[e] >> 16)); }
         FOR(h, 8) { const float a = expf((W[((size_t)t * TOP + i) * 8 + h] - m[h]) * 0.0625f); s[h] += a; FOR(e, 8) o[h][e] = fmaf(a, x[e], o[h][e]); }
     }

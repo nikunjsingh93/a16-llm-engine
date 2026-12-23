@@ -252,7 +252,7 @@ Part of the x86-64 Linux build; used if the driver is there and the card fits (`
 ## Mistral 5 Nano (x86-64 Linux, with or without an NVIDIA card)
 
 Tests: `a16 nano <gguf> tokens=<int32 file> [n= step=1..256 dump= from= gen= out= ram=GB card=layers pt=threads]`, on two laptops also `peer= next= draft=`. The server and chat take two
-laptops (`scripts/nano.sh`, `a16 serve <gguf> peer=`, `a16 nano-help`); not in the launcher yet. No pictures, no JSON schemas.
+laptops (`scripts/nano.sh`, `a16 serve <gguf> peer=`, `a16 nano-help`), or the launcher (`nano=`, `peer=`, `nanoctx=`; below). No pictures, no JSON schemas.
 
 - The file is ggml-org's MXFP4 GGUF (architecture `nemochonk`), used as it is: nothing is written beside it. 40 blocks over three residual streams, 32 with Gated DeltaProduct
   (three DeltaNet steps a token; only the first forgets, only the last is read), 8 with attention over the 2,048 best positions, 28 with 10 of 512 experts in a latent width of 768.
@@ -277,7 +277,12 @@ laptops (`scripts/nano.sh`, `a16 serve <gguf> peer=`, `a16 nano-help`); not in t
 - **Never pin the experts' memory** (`Cu::pin` of 29 of the Dell's 31 GB): the system had nothing left, killed its journal, and answered nobody for about 20 minutes. They go through four small pinned buffers.
 - Drafts: the draft layer from the mtp- file (layer 40; split like the others), or repeats of the text (`Look`); up to 3 a pass, fewer when unsure (`A16_UNSURE`, 0.4). Written text is the same without.
 - Steps back: the last pass's tokens (`keep`), or to the one kept state, before a prompt's last token (`mark`, `rewind`). Any other change of the chat's start is read again.
-- The context's keys lie on the cards, beside the experts: room for 234 + 231 with 8k, 125 + 122 with 32k.
+- The attention's caches lie on the cards, a position's of all layers together (13.8 KB), from the start of what is free there; experts fill it from the end. `Dir::open` says how many places the chat's
+  length leaves, and those beyond go before a pass needs them. So a large `ctx` costs nothing until it is used: 275 + 272 experts at the start with 64k, about one fewer on each card for every 240 tokens.
+  64k is the most that fits (the engine says so if not). `A16_STEP=24` makes each position take 24 times the memory: the way to test a full context with a short text.
+- The launcher (`gate.rs`, `Conf::second`): a request that names `mistral-5-nano` goes to it, any other to the first model. The other one is unloaded once its requests are done. The second computer runs
+  `a16 nano-help` as a service that restarts: it takes memory only when called, and refuses with less than 9 GB free. Silence for 20 s in a pass (300 while loading) ends either side; the helper also
+  ends after two minutes without the first one's beat.
 - `src/nanochat.rs`: the format of the file's template. "xhigh" is its max; "off" is ours: low, with an empty thought.
 - `A16_USES=<file>`, `A16_KEEP=0` (don't write it), `A16_HOT=<most on a card>`, `A16_SWAPS`, `A16_MOST`, `A16_BEAT` (us): for tests.
 - Expected: KL against llama.cpp 0.0031 (315 of 320), past position 2,048 0.0027 (145 of 150).

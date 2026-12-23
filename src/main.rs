@@ -91,6 +91,7 @@ fn settings(text: &str) -> Result<Vec<(String, String)>, String> {
         let (k, v) = (k.trim().to_ascii_lowercase(), v.split('#').next().unwrap().trim().trim_matches('"'));
         let within = match k.as_str() {
             "ctx" => 2048..=262144,
+            "nanoctx" => 2048..=65536,
             "port" => 1..=65535,
             "drafts" => 0..=3,
             // (Muse Glimmer's own)
@@ -101,11 +102,11 @@ fn settings(text: &str) -> Result<Vec<(String, String)>, String> {
             "idle" => 0..=86400,
             "ram" => 0..=1024,
             "heat" => 0..=110,
-            "mmproj" | "host" | "key" | "card" | "page" | "klein" | "flux3" | "zimage" | "upscaler" | "sd" | "sddevice" | "pictures" => {
+            "mmproj" | "host" | "key" | "card" | "page" | "klein" | "flux3" | "zimage" | "upscaler" | "sd" | "sddevice" | "pictures" | "nano" | "peer" => {
                 o.push((k, v.to_string()));
                 continue;
             }
-            _ => return Err(bad("no such setting (ctx, port, mmproj, most, drafts, guesses, block, pt, dt, host, key, page, idle, card, ram, heat, klein, flux3, zimage, upscaler, sd, sddevice, pictures)")),
+            _ => return Err(bad("no such setting (ctx, port, mmproj, most, drafts, guesses, block, pt, dt, host, key, page, idle, card, ram, heat, klein, flux3, zimage, upscaler, sd, sddevice, pictures, nano, peer, nanoctx)")),
         };
         if !number(v).is_some_and(|n| within.contains(&n)) {
             return Err(bad(&format!("this takes a number from {} to {}", within.start(), within.end())));
@@ -251,7 +252,7 @@ fn gate() {
         v
     });
     let most = if eye_file(std::path::Path::new(&model)).is_some() { num("most", 1024).clamp(64, model::CELLS as usize) } else { 0 };
-    let mine = ["port=", "host=", "key=", "page=", "idle=", "follow=", "klein=", "flux3=", "zimage=", "upscaler=", "sd=", "sddevice=", "pictures="];
+    let mine = ["port=", "host=", "key=", "page=", "idle=", "follow=", "klein=", "flux3=", "zimage=", "upscaler=", "sd=", "sddevice=", "pictures=", "nano=", "peer=", "nanoctx="];
     // the image models: a folder for each, and stable-diffusion.cpp's sd-cli
     let files = |k: &str| arg(k).map(|d| paint::Files::find(std::path::Path::new(&d)).unwrap_or_else(|e| stop(format!("{k}: {e}"))));
     let (klein, flux3, zimage) = (files("klein"), files("flux3"), files("zimage"));
@@ -264,14 +265,26 @@ fn gate() {
         paint::Conf { sd, device: arg("sddevice"), klein, flux3, zimage, upscaler, out: need("pictures").into() }
     });
     let rest = std::env::args().skip(3).filter(|a| !mine.iter().any(|m| a.starts_with(m)));
+    let model = vec!["serve".to_string(), model].into_iter().chain(rest).collect();
+    let (mut models, mut args) = (vec![serve::entry(&serve::QWEN, num("ctx", 32768), most).text(false)], vec![model]);
+    // Mistral 5 Nano, on this computer and a second one
+    if let Some(f) = arg("nano") {
+        if !cfg!(gpu) { stop("nano: only the version for NVIDIA cards has it".into()) }
+        if !std::path::Path::new(&f).is_file() { stop(format!("nano: no model at {f}")) }
+        let Some(peer) = arg("peer") else { stop("nano needs the setting peer too: <address>:<port> of the computer that runs a16 nano-help".into()) };
+        let ctx = num("nanoctx", 65536);
+        models.push(serve::entry(&serve::NANO, ctx, 0).text(false));
+        args.push(vec!["serve".into(), f, format!("peer={peer}"), format!("ctx={ctx}")]);
+    }
     gate::run(gate::Conf {
         host: arg("host").unwrap_or("127.0.0.1".into()),
         port: num("port", 8190) as u16,
         keys,
         page: arg("page").is_none_or(|v| !v.eq_ignore_ascii_case("off")),
         idle: std::time::Duration::from_secs(num("idle", 600) as u64),
-        models: serve::models(num("ctx", 32768), most),
-        args: ["serve".to_string(), model].into_iter().chain(rest).collect(),
+        models,
+        args,
+        second: serve::NANO.name,
         paint,
     })
 }

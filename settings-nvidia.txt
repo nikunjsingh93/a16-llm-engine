@@ -49,3 +49,10 @@ block = 2048
 # sd = /path/to/sd-cli
 # sddevice = Vulkan1
 # pictures = /path/to/pictures
+
+# Mistral 5 Nano beside the model above, on this laptop and a second one joined by Thunderbolt: its first .gguf (the mtp- file beside it), and where
+# `a16 nano-help <the same .gguf> at=<address>:<port>` waits on the second. Requests that name the model mistral-5-nano go to it; only one is in memory.
+# nano = /path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf
+# peer = 10.0.0.2:5012
+# Its longest chat, at most 64k. It takes memory from the experts only as a chat grows.
+# nanoctx = 64k

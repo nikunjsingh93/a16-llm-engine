@@ -22,7 +22,8 @@ pub struct About {
     pub fit: fn(usize, usize, usize) -> (usize, usize),
 }
 pub const NAME: &str = "qwen4-35b-a3b";
-const QWEN: About = About { name: NAME, title: "Qwen4 35B", efforts: &["low", "high", "xhigh"], top_k: 20.0, fit: vision::fit };
+pub const QWEN: About = About { name: NAME, title: "Qwen4 35B", efforts: &["low", "high", "xhigh"], top_k: 20.0, fit: vision::fit };
+pub const NANO: About = About { name: "mistral-5-nano", title: "Mistral 5 Nano", efforts: &["low", "high", "xhigh"], top_k: 0.0, fit: vision::fit };
 pub static ABOUT: std::sync::OnceLock<About> = std::sync::OnceLock::new();
 fn about() -> &'static About {
     ABOUT.get_or_init(|| QWEN)
@@ -299,10 +300,14 @@ fn fail(w: &mut TcpStream, m: &str) -> std::io::Result<()> {
 }
 /// What /v1/models says.
 pub fn models(ctx: usize, most: usize) -> String {
+    obj([("object", s("list")), ("data", J::Arr(vec![entry(about(), ctx, most)]))]).text(false)
+}
+/// One model of it.
+pub fn entry(a: &About, ctx: usize, most: usize) -> J {
     // the same facts under the names different clients look for
     let (n, list) = (J::Num(ctx as f64), |x: &[&str]| J::Arr(x.iter().map(|x| s(x)).collect()));
-    let m = obj([
-        ("id", s(about().name)),
+    obj([
+        ("id", s(a.name)),
         ("object", s("model")),
         ("owned_by", s("a16")),
         ("context_length", n.clone()),
@@ -310,10 +315,8 @@ pub fn models(ctx: usize, most: usize) -> String {
         ("meta", obj([("n_ctx", n)])),
         ("input_modalities", list(if most > 0 { &["text", "image"] } else { &["text"] })),
         ("supports_reasoning", J::Bool(true)),
-        ("reasoning_effort_levels", list(about().efforts)),
-    ]);
-    let l = obj([("object", s("list")), ("data", J::Arr(vec![m]))]);
-    l.text(false)
+        ("reasoning_effort_levels", list(a.efforts)),
+    ])
 }
 /// Whether the client hung up. (A reply that is not streamed writes nothing until its end, so nothing else would tell.)
 pub fn gone(w: &TcpStream) -> bool {

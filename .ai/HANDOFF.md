@@ -20,6 +20,14 @@ Both run the build of 2026-12-22, whose launcher also makes, edits and enlarges 
 
 ## Recently Completed
 
+- 2026-12-23, later: **Nano in the Dell's launcher, and its context up to 64k** (asked for: both models on one port, 32k or 64k without a long test). Branch `nano`, pushed. How: PROJECT.md, "On two laptops".
+  Changed: `src/gate.rs` (two models), `src/serve.rs` (`entry`, `NANO`), `src/main.rs` (settings `nano`, `peer`, `nanoctx`), `src/gpu/pair.rs` and `nano.cu` (the caches grow, experts give way), `settings-nvidia.txt`.
+  Installed on the Dell (program and settings before: `.before-nano`). New on the P1: the user service `a16-nano` with its program in `~/a16-nano`; its launcher and Qwen4 are as they were.
+  Checked: the same bits past position 2,048, and with `A16_STEP=24`; the same 250 drafted tokens; a short chat the same before and after a 4,038-token one; through the launcher both models listed, swapped, one asked
+  while the other writes, no model named; one picture (Klein); on the Dell's own port Qwen4's reply the same as before. Each laptop refuses with a clear message when the other model has its memory.
+  `cargo test --release`: 21 pass on Windows (one new). `accuracy.sh` not run again: Qwen4's forward pass did not change since. Loading takes 18 to 25 s. Not tested: a chat really filled past 6,600 tokens,
+  the Dell's address from outside.
+
 - 2026-12-23, morning: **Mistral 5 Nano over both NVIDIA laptops, with drafts, a server and chat** (asked for: steps 2 and 4 of the plan, and faster reading). Branch `nano`. How it works, speeds and
   what to expect: PROJECT.md, "Mistral 5 Nano", "On two laptops". New: `src/gpu/pair.rs`, `src/nanochat.rs`, `scripts/nano.sh`. Changed: `src/nano.rs`, `src/gpu/nano.rs`, `nano.cu`, `nano.ptx`,
   `src/tok.rs` (Mistral's words), `src/chat.rs` (`again`, moved from `glimchat.rs`), `src/pool.rs`, `src/linux.rs`, `src/main.rs`. The mtp- file (3.5 GB, checksum right) is on both laptops.
@@ -30,7 +38,7 @@ Both run the build of 2026-12-22, whose launcher also makes, edits and enlarges 
   against llama.cpp's on 237,281 tokens of code and mixed scripts: the same. By the API: two turns, two calls at once and their results, a stop string, a client that leaves, the same question twice.
   Qwen4 against the installed build: the same 600-token dump, 300 written tokens (drafts 3 and 0) and tokenizer; `accuracy.sh` on the Dell gives the expected numbers. `cargo test --release`: 20 pass on Windows, 21 on
   the Dell. `glimchat.rs` was only compiled, not run. The chat page loads with Nano (through an ssh tunnel), but chats were tried by the API only.
-  Not installed. The build is in `~/build/nano` on both (`run/scripts/nano.sh`). Not done: the launcher (loading on request, a key, other machines), the P1 as the first computer, contexts filled past 6,600 tokens.
+  Not done: the P1 as the first computer, contexts filled past 6,600 tokens. (Installed later that day, above.)
 
 - 2026-12-23, night: **Mistral 5 Nano runs in this engine on the Dell alone** (asked for: step 1 of the plan under Next Steps). Branch `nano`. How it works, accuracy and
   times: PROJECT.md, "Mistral 5 Nano". New: `src/nano.rs`, `src/b32.rs`, `src/gpu/nano.rs`, `nano.cu`, `nano.ptx`. Changed: `src/main.rs` (command `nano`), `src/gguf.rs` (the size of type 39),
@@ -379,7 +387,7 @@ Earlier in the same session, with the same engine code:
 
 ## Next Steps
 
-- Mistral 5 Nano over both NVIDIA laptops: the launcher (load on request, only while Qwen4 is out of memory on both), if the owner wants it. A direct Thunderbolt link in TCP's place would now save
+- Mistral 5 Nano over both NVIDIA laptops: a chat that fills 32k or 64k. A direct Thunderbolt link in TCP's place would now save
   little: swaps wait mostly for the other side's work.
 - Pictures: once JoltDesk shows them (its own repository), try one from there and one through the owner's reverse proxy, and see that the link has the public address and https.
 - The NVIDIA version on the second laptop (done 2026-12-18, above): if the owner wants, a lower clock (`max_perf_pct`) there instead of

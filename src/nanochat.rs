@@ -3,7 +3,7 @@ use crate::chat::{self, W};
 use crate::json::{J, obj, s};
 use crate::nano::{Look, Model, pair::{self, DRAFT, Pair}};
 use crate::run::Stats;
-use crate::serve::{self, About, Ev, Req, Rng, Samp, pick};
+use crate::serve::{self, Ev, Req, Rng, Samp, pick};
 use crate::tok::Tok;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -167,9 +167,10 @@ pub fn serve(path: &str, ctx: usize, port: u16) {
     let md: &'static Model = Box::leak(Box::new(Model::load(Path::new(path), num("ram", 0) * 1_000_000_000, 0, true, next.as_deref().map(Path::new))));
     let tk = tk.join().unwrap();
     let k = Marks::new(&tk);
-    let _ = serve::ABOUT.set(About { name: "mistral-5-nano", title: "Mistral 5 Nano", efforts: &["low", "high", "xhigh"], top_k: 0.0, fit: crate::vision::fit });
-    let rx = serve::listen(ctx, port, 0);
+    let _ = serve::ABOUT.set(serve::NANO);
     let p = Pair::call(md, path, line, ctx, num("pt", threads()));
+    // (last: the launcher takes the open port for a loaded model)
+    let rx = serve::listen(ctx, port, 0);
     let mut r = Runner { p, look: Look::new(&[]), most: num("draft", 3).min(DRAFT - 1), st: Stats::default(), draft: next.is_some() };
     println!("ready: http://127.0.0.1:{port} (chat page; API under /v1), context {ctx}, drafts {}", if r.draft { "on" } else { "off (no mtp- file beside the model)" });
     while let Ok(q) = rx.recv() {
