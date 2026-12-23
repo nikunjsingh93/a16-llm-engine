@@ -37,12 +37,23 @@ pub fn drafter(path: &str) -> Option<String> {
     let f: PathBuf = p.with_file_name(format!("mtp-{}", p.file_name()?.to_str()?));
     f.exists().then(|| f.to_str().unwrap().to_string())
 }
-/// The prompt, up to where the reply begins.
+/// The prompt, up to where the reply begins, and the places worth keeping the model's state at: before the first user turn, before the last one, and before
+/// what JoltDesk adds to the last message only (`chat::NOTE`).
 /// `pics`: each picture's first token id, and its count.
-fn prompt(t: &Tok, k: &Marks, q: &Req, pics: &[(u32, usize)]) -> Vec<u32> {
+fn prompt(t: &Tok, k: &Marks, q: &Req, pics: &[(u32, usize)]) -> (Vec<u32>, Vec<usize>) {
+    let (mut keep, mut turn) = (vec![], 0);
     let mut pics = pics.iter();
     let role = |m: &J| match m.get("role").str().unwrap_or("user") { "developer" => "system", "tool" => "tool", "system" => "system", "assistant" => "assistant", _ => "user" };
     let mut w = W { t, out: vec![k.bos], text: String::new() };
+    let mut add = |w: &mut W, x: &str| {
+        let Some(i) = x.rfind(chat::NOTE) else { w.s(x); return };
+        let (a, b) = x.split_at(x[..i].trim_end_matches(['\n', '\r']).len());
+        w.s(a).flush();
+        // (a few tokens early, as in `chat::prompt`)
+        let n = w.out.len();
+        keep.push(if w.out[n.saturating_sub(4)..].iter().all(|&t| t < PIC) { n.saturating_sub(4) } else { n });
+        w.s(b);
+    };
     // a message's texts; `some`: whether text stands before them in the same turn
     let mut say = |w: &mut W, m: &J, some: &mut bool| {
         let mut sep = if *some { "\n\n" } else { "" };
@@ -54,12 +65,12 @@ fn prompt(t: &Tok, k: &Marks, q: &Req, pics: &[(u32, usize)]) -> Vec<u32> {
                     w.out.extend(id..id + n as u32);
                     w.m(k.seen);
                     (sep, *some) = ("", false);
-                } else if let Some(x) = p.get("text").str().filter(|x| !x.is_empty()) { w.s(sep).s(x); sep = ""; *some = true; }
+                } else if let Some(x) = p.get("text").str().filter(|x| !x.is_empty()) { w.s(sep); add(w, x); sep = ""; *some = true; }
             },
-            c => if let Some(x) = c.str().filter(|x| !x.is_empty()) { w.s(sep).s(x); *some = true; },
+            c => if let Some(x) = c.str().filter(|x| !x.is_empty()) { w.s(sep); add(w, x); *some = true; },
         }
     };
-    let (mut told, mut some) = (false, false);
+    let (mut told, mut some, mut start) = (false, false, 0);
     let mut calls: Vec<&J> = vec![];
     let mut results: Vec<&J> = vec![];
     for (i, m) in q.msgs.iter().enumerate() {
@@ -82,8 +93,9 @@ fn prompt(t: &Tok, k: &Marks, q: &Req, pics: &[(u32, usize)]) -> Vec<u32> {
                     }
                     let e = match &q.effort[..] { "off" | "low" => "low", "xhigh" => "max", _ => "high" };
                     w.m(k.set).s(&obj([("reasoning_effort", s(e))]).text(true)).m(k.unset);
+                    start = w.out.len();
                 }
-                if first { w.m(k.inst); }
+                if first { w.flush(); turn = w.out.len(); w.m(k.inst); }
                 say(&mut w, m, &mut some);
                 if last { w.m(k.uninst); }
             }
@@ -118,10 +130,14 @@ fn prompt(t: &Tok, k: &Marks, q: &Req, pics: &[(u32, usize)]) -> Vec<u32> {
         }
     }
     w.flush();
-    w.out
+    keep.extend([start, turn]);
+    keep.sort();
+    keep.dedup();
+    (w.out, keep)
 }
+/// `kept`: where the kept states stand, and their places; `same`: how much of the last prompt was as before;
 /// `pics`: the numbers of the last pictures' rows, and what tells these apart; `cells`: how many a picture may have
-struct Runner { p: Pair, look: Look, most: usize, st: Stats, draft: bool, eye: Option<Eye>, cells: usize, pics: Vec<(u32, u64)>, seen: u32 }
+struct Runner { p: Pair, look: Look, most: usize, st: Stats, draft: bool, eye: Option<Eye>, cells: usize, pics: Vec<(u32, u64)>, seen: u32, kept: Vec<(usize, usize)>, same: usize }
 /// pictures kept from earlier requests
 const PICS: usize = 8;
 impl Runner {
@@ -148,22 +164,37 @@ impl Runner {
         ids
     }
     fn row(&self, r: usize) -> &[f32] { unsafe { std::slice::from_raw_parts(self.p.logits().at(r * VOCAB), VOCAB) } }
-    /// Reads what is new of the prompt; how much was there already. The state before its last token is kept.
-    fn prompt(&mut self, t: &[u32], mut go: impl FnMut(usize) -> bool) -> Option<usize> {
+    /// Reads what is new of the prompt; how much was there already. The states at the places `keep` and before its last token are kept.
+    fn prompt(&mut self, t: &[u32], keep: &[usize], mut go: impl FnMut(usize) -> bool) -> Option<usize> {
         let same = self.p.hist.iter().zip(t).take_while(|(a, b)| a == b).count();
         let n = t.len();
-        let kept = if same == self.p.hist.len() && same < n { same } else if self.p.held > 0 && same >= self.p.held && self.p.held < n { self.p.rewind(); self.p.held } else { self.p.again(); 0 };
-        let mut at = kept;
-        while at + 1 < n {
-            if !go(at) { return None; }
-            let k = (n - 1 - at).min(crate::nano::MOST);
-            self.p.forward(&t[at..at + k], &[]);
-            at += k;
+        // (what comes after the common part is about to be overwritten)
+        self.kept.retain(|k| k.0 <= same);
+        self.same = same;
+        let best = self.kept.iter().copied().filter(|k| k.0 < n).max();
+        let had = match best {
+            _ if same == self.p.hist.len() && same < n => same,
+            Some((at, i)) => { self.p.rewind(i); at }
+            None => { self.p.again(); self.kept.clear(); 0 }
+        };
+        let mut at = had;
+        for &to in keep.iter().filter(|&&p| p > had && p + 1 < n).chain([&(n - 1)]) {
+            while at < to {
+                if !go(at) { return None; }
+                let k = (to - at).min(crate::nano::MOST);
+                self.p.forward(&t[at..at + k], &[]);
+                at += k;
+            }
+            if self.kept.iter().any(|k| k.0 == to) { continue; }
+            // the first is the one before the first user turn; after it, the oldest goes
+            if self.kept.len() == pair::PLACES { self.kept.remove(1); }
+            let i = (0..pair::PLACES).find(|i| self.kept.iter().all(|k| k.1 != *i)).unwrap();
+            self.p.mark(i);
+            self.kept.push((to, i));
         }
-        self.p.mark();
         self.p.forward(&t[n - 1..], &[0]);
         self.look = Look::new(t);
-        Some(kept)
+        Some(had)
     }
     /// After the token `t`: what follows it, one token or, with right guesses, more.
     fn write(&mut self, t: u32, sp: &Samp, rng: &mut Rng, out: &mut Vec<u32>) {
@@ -212,7 +243,7 @@ pub fn serve(path: &str, ctx: usize, port: u16) {
     // (last: the launcher takes the open port for a loaded model)
     let eye = file.and_then(|f| Eye::open(&f).map_err(|e| eprintln!("no pictures: {e}")).ok());
     let rx = serve::listen(ctx, port, if eye.is_some() { most } else { 0 });
-    let mut r = Runner { p, look: Look::new(&[]), most: num("draft", 3).min(DRAFT - 1), st: Stats::default(), draft: next.is_some(), eye, cells: most.max(1), pics: vec![], seen: 0 };
+    let mut r = Runner { p, look: Look::new(&[]), most: num("draft", 3).min(DRAFT - 1), st: Stats::default(), draft: next.is_some(), eye, cells: most.max(1), pics: vec![], seen: 0, kept: vec![], same: 0 };
     println!("ready: http://127.0.0.1:{port} (chat page; API under /v1), context {ctx}, drafts {}, pictures {}", if r.draft { "on" } else { "off (no mtp- file beside the model)" }, if r.eye.is_some() { "on" } else { "off" });
     while let Ok(q) = rx.recv() {
         reply(&mut r, &tk, &k, q);
@@ -231,7 +262,11 @@ fn reply(r: &mut Runner, tk: &Tok, k: &Marks, mut q: Req) {
     }
     let pics = r.see(v);
     if np > 0 { println!("{np} pictures of {size} tokens in {:.2} s", t.elapsed().as_secs_f64()); }
-    let mut p = chat::again(tk, &r.p.hist, prompt(tk, k, &q, &pics));
+    let (new, mut keep) = prompt(tk, k, &q, &pics);
+    let was = new.len();
+    let mut p = chat::again(tk, &r.p.hist, new);
+    // (only what is before the new text can have been cut into more or fewer tokens)
+    for x in &mut keep { *x = (*x + p.len()).saturating_sub(was); }
     if q.effort == "off" && q.tools.is_empty() { p.extend([k.think, k.unthink]); }
     let (n, cap) = (p.len(), r.p.cap);
     if n + 8 > cap {
@@ -240,7 +275,7 @@ fn reply(r: &mut Runner, tk: &Tok, k: &Marks, mut q: Req) {
     }
     let mut had = None;
     let go = |at| q.out.send(Ev::Read(n, *had.get_or_insert(at), at, t.elapsed().as_secs_f64())).is_ok();
-    let Some(kept) = r.prompt(&p, go) else { return };
+    let Some(kept) = r.prompt(&p, &keep, go) else { return };
     let tr = t.elapsed().as_secs_f64();
     let _ = q.out.send(Ev::Read(n, kept, n, tr));
     let t = Instant::now();
@@ -308,8 +343,8 @@ fn reply(r: &mut Runner, tk: &Tok, k: &Marks, mut q: Req) {
     let st = r.st;
     let ms = |i: usize| st.t[i] * 1e3 / st.passes.max(1) as f64;
     println!(
-        "read {n} tokens ({kept} kept) in {tr:.2} s = {:.0} tok/s; wrote {wrote} in {tw:.2} s = {:.1} tok/s; {} of {} drafts right in {} passes; ms a pass: draft {:.1}, pass {:.1}, pick {:.1}",
-        (n - kept) as f64 / tr, wrote as f64 / tw, st.accepted, st.drafted, st.passes, ms(0), ms(1), ms(2)
+        "read {n} tokens ({kept} kept, {} as before) in {tr:.2} s = {:.0} tok/s; wrote {wrote} in {tw:.2} s = {:.1} tok/s; {} of {} drafts right in {} passes; ms a pass: draft {:.1}, pass {:.1}, pick {:.1}",
+        r.same, (n - kept) as f64 / tr, wrote as f64 / tw, st.accepted, st.drafted, st.passes, ms(0), ms(1), ms(2)
     );
     let _ = q.out.send(Ev::Done { why, read: n, kept, wrote, tr, tw, st });
 }

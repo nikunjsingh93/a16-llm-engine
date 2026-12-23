@@ -276,7 +276,9 @@ laptops (`scripts/nano.sh`, `a16 serve <gguf> peer=`, `a16 nano-help`), or the l
   timed at the start: 0.53 ms each on the Dell (8 lanes), 0.42 on the P1 (16; probably held back by the copy in memory).
 - **Never pin the experts' memory** (`Cu::pin` of 29 of the Dell's 31 GB): the system had nothing left, killed its journal, and answered nobody for about 20 minutes. They go through four small pinned buffers.
 - Drafts: the draft layer from the mtp- file (layer 40; split like the others), or repeats of the text (`Look`); up to 3 a pass, fewer when unsure (`A16_UNSURE`, 0.4). Written text is the same without.
-- Steps back: the last pass's tokens (`keep`), or to the one kept state, before a prompt's last token (`mark`, `rewind`). Any other change of the chat's start is read again.
+- Steps back: the last pass's tokens (`keep`), or to one of six kept states (`mark`, `rewind`; `pair::PLACES`): before the first user turn, before the last one, before what JoltDesk adds to the last
+  message only (`chat::NOTE`), and before a prompt's last token. What comes after a changed place is read again, so a long reply after such a note is read once more.
+- `heat::board` (ThinkPads; `board=75`, 0: off): rests a little between layers when the board's slow sensor (SEN2) passes 74 degrees, and logs all of them if the firmware's limit falls below 14 W.
 - The attention's caches lie on the cards, a position's of all layers together (13.8 KB), from the start of what is free there; experts fill it from the end. `Dir::open` says how many places the chat's
   length leaves, and those beyond go before a pass needs them. So a large `ctx` costs nothing until it is used: 275 + 272 experts at the start with 64k, about one fewer on each card for every 240 tokens.
   Past what the cards hold (`Pair::near`: position 40,158 with 92k, 54,693 with 64k), a position leaves only its index key on the card (4.6 KB; each token looks at all of them) and its keys and values lie in the

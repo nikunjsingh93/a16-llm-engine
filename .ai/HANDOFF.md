@@ -20,6 +20,14 @@ Both run the build of 2026-12-22, whose launcher also makes, edits and enlarges 
 
 ## Recently Completed
 
+- 2026-12-23, evening: **Nano read every chat anew** (the owner saw it). JoltDesk's note stands only in the newest message, and Nano's one kept state lay behind it. Now six states, as for Qwen4 (`src/nanochat.rs`,
+  `src/gpu/pair.rs`; the two computers' version changed, so both need the same build). Checked: chats with such notes read 153 and 158 tokens instead of 1,670 and 1,804, with the same replies as read anew;
+  `pair-long` the same bits, the same 250 drafted tokens; 21 tests on Windows. The log now says how much of a prompt was as before.
+  **Why writing falls from about 30 to 23 tok/s, and once to 15**: heat. After about 90 s the first laptop's processor is at 100 degrees and `thermald` holds it to 16 to 18 W (1.2 to 1.4 GHz; its limit there is
+  a real one). The ThinkPad's firmware goes to 15 W (2.1 GHz) at once and, when its board gets hotter, to 5 W (0.8 to 1.3 GHz; 87 instead of 175 tok/s reading). `thermald` does not run on the ThinkPad, unlike
+  what is said below. Its reset timer needs all sensors under 68 degrees, which does not happen while Nano works. New: `heat::board`. In a test of 5,800 tokens read and 4,000 written it stayed at 15 W with SEN2
+  at 74 at most, and the rest itself was hardly or not needed: that SEN2 is what the 5 W follow is a guess; the log will tell. Tried and dropped: threads that sleep 5 us at a time while they wait (22 against 23
+  tok/s hot, two runs each). Installed on both laptops (before: `a16.before-cache`).
 - 2026-12-23, last: **Nano with 92k of context** (asked for, together with pictures for it).. Changed: `src/gpu/nano.cu` and
   `pair.rs` (later positions' keys and values in the computer's memory), `src/main.rs` (`nanoctx` up to 128k). How: PROJECT.md, "On two laptops". Installed on both laptops, `nanoctx = 92k` on the Dell (program
   before: `a16.before-92k`). Checked: the same bits past position 2,048 with `A16_NEAR=500` and with `A16_STEP=34`, the same 250 drafted tokens with `A16_NEAR=60`; loads with 92k, short chats as with 64k (27 and

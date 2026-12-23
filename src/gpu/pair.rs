@@ -21,6 +21,9 @@ const YA: usize = GA + 2 * HD + 128;
 /// a layer's state in bytes; tokens a pass at most of which only the first may be kept (`keep`; three more fit in `past`)
 const STATE: usize = HS * 64 * 128 * 4;
 pub const DRAFT: usize = 5;
+/// places for kept states (about 0.7 MB a DeltaProduct layer each, on both computers), and the bytes of one
+pub const PLACES: usize = 6;
+const HELD: usize = STATE + 8 * CS * 4;
 /// how many of the first computer's eighths of the output table a guess is chosen from (tokens with low numbers are common)
 const COMMON: usize = 2;
 /// Guesses go on while they are all right with at least this chance.
@@ -471,6 +474,7 @@ struct Team { job: AtomicPtr<Work>, busy: AtomicBool, ns: AtomicU64, file: Atomi
 impl Team {
     fn start(md: &'static Model, b: &'static Buf, acc: P<i64>, nt: usize) -> &'static Team {
         let t: &'static Team = Box::leak(Box::new(Team { job: Default::default(), busy: AtomicBool::new(false), ns: AtomicU64::new(0), file: AtomicU64::new(0), wake: AtomicU64::new(0), at: Mutex::new(Instant::now()), end: Mutex::new(Instant::now()), by: Default::default() }));
+        crate::gpu::heat::board(crate::arg("board").and_then(|s| s.parse().ok()).unwrap_or(75));
         std::thread::spawn(move || {
             let pool = Pool::at(nt, 1);
             let mut since = Instant::now();
@@ -526,8 +530,8 @@ pub struct Pair {
     step: usize, share: [usize; 2],
     /// how many positions have their keys and values on the card; from there on, the bytes a position takes on the card and beside it
     near: usize, thin: usize, off: usize,
-    /// where the kept state stands
-    pub held: usize,
+    /// where the kept states stand
+    held: [usize; PLACES],
     /// the pictures' rows, by the numbers in their tokens' ids
     pics: Vec<(u32, Vec<f32>)>,
     x: u64, q: u64, qs: u64, o: u64, big: u64, qk: u64, v: u64, ab: u64, mid: u64, mq: u64, ms: u64, u: u64, ub: u64, u2: u64, lg: u64, la: u64,
@@ -566,7 +570,7 @@ impl Pair {
                     let at: Vec<usize> = (0..1 + R).flat_map(|j| (j * H + h0) * 128..(j * H + h1) * 128)
                         .chain((0..R).flat_map(|j| ((1 + R) * H * 128 + (j * H + h0) * 64)..((1 + R) * H * 128 + (j * H + h1) * 64))).collect();
                     let conv: Vec<f32> = (0..4).flat_map(|k| at.iter().map(move |c| k * C + c)).map(|i| r.conv[i]).collect();
-                    rec = Some(PRec { p: put(&ro, g, &p, (0, usize::MAX), stage), out: w("attn_output"), conv: ro.put(&conv), dt: ro.put(&r.dt[h0..h1]), a: ro.put(&r.a[h0..h1]), norm: ro.put(&r.norm[h0 * 64..h1 * 64]), s: ro.alloc(STATE), past: ro.alloc(8 * CS * 4), snap: ro.alloc((DRAFT - 1) * STATE), kept: P(cu.host(STATE + 8 * CS * 4)) });
+                    rec = Some(PRec { p: put(&ro, g, &p, (0, usize::MAX), stage), out: w("attn_output"), conv: ro.put(&conv), dt: ro.put(&r.dt[h0..h1]), a: ro.put(&r.a[h0..h1]), norm: ro.put(&r.norm[h0 * 64..h1 * 64]), s: ro.alloc(STATE), past: ro.alloc(8 * CS * 4), snap: ro.alloc((DRAFT - 1) * STATE), kept: P(cu.host(PLACES * HELD)) });
                 }
                 Tok::A(r) => {
                     let p = [(n("attn_q"), me * GA, me * GA + GA), (n("attn_k"), 0, HD), (n("attn_v"), 0, HD), (n("indexer.attn_k"), 0, 128)];
@@ -606,7 +610,7 @@ impl Pair {
         // (the experts' sums go right where they are sent from; for fewer tokens they are moved)
         let team = Team::start(md, b, b.acc, nt);
         let p = Pair {
-            cu, me, md, b, team, link, dir: Dir::new(room, [0; 2]), work: Work::default(), hot: Hot::new(cu, md, 0, &ro), jobs: vec![], carded: false, used: vec![], all: vec![], first: 0, l, next, hh: f(m * D), h0: 0, hist: vec![], fed: 0, head: read(&md.head), out, cap, pos: 0, held: 0, step: 0, share: [0; 2], near: 0, thin: 0, off: 0, pics: vec![],
+            cu, me, md, b, team, link, dir: Dir::new(room, [0; 2]), work: Work::default(), hot: Hot::new(cu, md, 0, &ro), jobs: vec![], carded: false, used: vec![], all: vec![], first: 0, l, next, hh: f(m * D), h0: 0, hist: vec![], fed: 0, head: read(&md.head), out, cap, pos: 0, held: [0; PLACES], step: 0, share: [0; 2], near: 0, thin: 0, off: 0, pics: vec![],
             x: f(m * S * D), q: f(m * D / 2), qs: f(m * D / 16), o: f(m * D), big: f(m * YS), qk: f(m * HS * 4 * 128), v: f(m * HS * R * 64), ab: f(m * HS * 4), mid: f(m * FF / 2), mq: f(m * FF / 4), ms: f(m * FF / 32),
             u: f(m * D), ub: f(m * D), u2: f(m * D), lg: f(m * NE), la: f(m * LAT), iq: f(m * IX), hw: f(m * 4), f: f(PICK * cap), sel: f(m * TOP), w: f(m * TOP * 8), m: f(m * 64), po: f(m * 64 * HD), ps: f(m * 64), lo: f(LR * VOCAB / 2),
             hx: P(cu.host(m * S * D)), ha: P(cu.host(m * GA / 32 * 36)), hb: P(cu.host(m * GA / 32 * 36)), fa, fb: P(cu.host(m * (D * 4 + LAT * 8))), hq: P(cu.host(m * LAT)), hs: P(cu.host(m * LAT / 32)), hl: P(cu.host(LR * VOCAB / 2)),
@@ -687,21 +691,21 @@ impl Pair {
     }
     /// This picture won't be asked for again.
     pub fn forget(&mut self, id: u32) { ints(&mut self.link, &[9, id, 0], 0); self.pics.retain(|p| p.0 != id); }
-    /// Keeps the state to come `back_to` later. (The attention's keys and values stay where they are.)
-    fn hold(&mut self) {
-        for r in self.l.iter().filter_map(|l| l.rec.as_ref()) { self.cu.fetch(r.kept.0, r.s, STATE); self.cu.fetch(r.kept.at(STATE), r.past, 8 * CS * 4); }
-        self.held = self.pos;
+    /// Keeps the state in place `i` to come `back_to` later. (The attention's keys and values stay where they are.)
+    fn hold(&mut self, i: usize) {
+        for r in self.l.iter().filter_map(|l| l.rec.as_ref()) { self.cu.fetch(r.kept.at(i * HELD), r.s, STATE); self.cu.fetch(r.kept.at(i * HELD + STATE), r.past, 8 * CS * 4); }
+        self.held[i] = self.pos;
     }
-    fn back_to(&mut self) {
-        for r in self.l.iter().filter_map(|l| l.rec.as_ref()) { self.cu.send(r.s, r.kept.0, STATE); self.cu.send(r.past, r.kept.at(STATE), 8 * CS * 4); }
-        self.pos = self.held;
+    fn back_to(&mut self, i: usize) {
+        for r in self.l.iter().filter_map(|l| l.rec.as_ref()) { self.cu.send(r.s, r.kept.at(i * HELD), STATE); self.cu.send(r.past, r.kept.at(i * HELD + STATE), 8 * CS * 4); }
+        self.pos = self.held[i];
         self.hist.truncate(self.pos);
         self.fed = self.fed.min(self.pos);
     }
     pub fn reset(&mut self) {
         self.cu.sync();
         for r in self.l.iter().filter_map(|l| l.rec.as_ref()) { self.cu.zero(r.s, STATE); self.cu.zero(r.past, 8 * CS * 4); }
-        (self.pos, self.fed, self.held) = (0, 0, 0);
+        (self.pos, self.fed, self.held) = (0, 0, [0; PLACES]);
         self.hist.clear();
     }
     /// The logits of the tokens `rows` go to b.logits on the first computer.
@@ -718,7 +722,12 @@ impl Pair {
         } }
         cu.send(self.x, self.hx.0, n * S * D);
         let layers = std::mem::take(&mut self.l);
-        for (li, (c, l)) in layers.iter().zip(&md.l).enumerate() { self.layer(li, c, l, n, base); }
+        for (li, (c, l)) in layers.iter().zip(&md.l).enumerate() {
+            let t = Instant::now();
+            self.layer(li, c, l, n, base);
+            let d = crate::gpu::heat::ease(t.elapsed());
+            if !d.is_zero() { std::thread::sleep(d); self.t = Instant::now(); }
+        }
         self.l = layers;
         self.pos += n;
         self.hist.extend(toks);
@@ -1022,7 +1031,7 @@ fn ours(k: usize) -> f64 { 0.00007 + 0.00005 * k as f64 }
 /// The file beside the model with how much each expert was used: an f32 each.
 static KEPT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 fn uses() -> std::path::PathBuf { std::env::var("A16_USES").map(Into::into).unwrap_or_else(|_| KEPT.get().unwrap().clone()) }
-const HELLO: u32 = 0x4e414e30;
+const HELLO: u32 = 0x4e414e32;
 fn ints(l: &mut Link, out: &[u32], n: usize) -> Vec<u32> {
     let o: Vec<u8> = out.iter().flat_map(|x| x.to_le_bytes()).collect();
     let mut i = vec![0u8; n * 4];
@@ -1030,7 +1039,7 @@ fn ints(l: &mut Link, out: &[u32], n: usize) -> Vec<u32> {
     i.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
 }
 /// What the first computer tells the other: 0, read these tokens; 1, begin anew; 2, the end; 3, print the times; 4, keep only the first of the
-/// last pass's tokens; 5, guess what follows this one; 6, keep the state; 7, go back to it;
+/// last pass's tokens; 5, guess what follows this one; 6, keep the state in this place; 7, go back to it;
 /// 8, a picture's rows; 9, forget a picture.
 impl Pair {
     pub fn forward(&mut self, toks: &[u32], rows: &[usize]) {
@@ -1047,8 +1056,8 @@ impl Pair {
         self.guess(last, m)
     }
     pub fn again(&mut self) { ints(&mut self.link, &[1, 0, 0], 0); self.reset(); }
-    pub fn mark(&mut self) { ints(&mut self.link, &[6, 0, 0], 0); self.hold(); }
-    pub fn rewind(&mut self) { ints(&mut self.link, &[7, 0, 0], 0); self.back_to(); }
+    pub fn mark(&mut self, i: usize) { ints(&mut self.link, &[6, i as u32, 0], 0); self.hold(i); }
+    pub fn rewind(&mut self, i: usize) { ints(&mut self.link, &[7, i as u32, 0], 0); self.back_to(i); }
     /// Has the other computer print its times.
     pub fn show(&mut self, n: usize) { ints(&mut self.link, &[3, n as u32, 0], 0); }
     /// Keeps how much the experts were used, for the next start. (Older uses fade: all count as 3,000 passes at most.)
@@ -1137,8 +1146,8 @@ pub fn help(path: &str, at: &str, ram: usize, nt: usize, next: Option<&str>) {
                 p.pics.push((h[1], v));
             }
             9 => p.pics.retain(|p| p.0 != h[1]),
-            6 => p.hold(),
-            7 => p.back_to(),
+            6 => p.hold(h[1] as usize),
+            7 => p.back_to(h[1] as usize),
             5 => { p.guess(h[1], h[2] as usize); }
             4 => p.back(h[1] as usize, h[2] as usize),
             3 => { println!("{} tokens:", h[1]); p.tell(h[1] as usize); }

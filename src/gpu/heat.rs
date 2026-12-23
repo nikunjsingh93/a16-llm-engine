@@ -62,3 +62,32 @@ pub fn pause() {
     let work = ROUND * (1000 - r) / 1000;
     if t > work { std::thread::sleep(Duration::from_micros(ROUND - t)); }
 }
+
+/// Of a ThinkPad's time, what to rest for its board, in thousandths.
+static BOARD: AtomicU32 = AtomicU32::new(0);
+/// The firmware of a ThinkPad P1 Gen 3 lowers the processor's limit to 5 W when its board gets hot, and leaves it there (FINDINGS). This keeps the sensor
+/// that rises slowly from passing `most` degrees, and says when the limit fell all the same.
+pub fn board(most: usize) {
+    if most == 0 || !std::path::Path::new("/sys/devices/platform/thinkpad_acpi/dytc_lapmode").exists() { return; }
+    let z: Vec<_> = std::fs::read_dir("/sys/class/thermal").into_iter().flatten().flatten().map(|e| e.path())
+        .filter_map(|p| { let t = std::fs::read_to_string(p.join("type")).ok()?; t.starts_with("SEN").then(|| (t.trim().to_string(), p.join("temp"))) }).collect();
+    let Some(slow) = z.iter().position(|z| z.0 == "SEN2") else { return };
+    let read = |p: &std::path::Path| std::fs::read_to_string(p).ok().and_then(|s| s.trim().parse::<f32>().ok());
+    std::thread::spawn(move || {
+        crate::sys::aside();
+        let mut low = false;
+        loop {
+            let t = read(&z[slow].1).unwrap_or(0.0) / 1000.0;
+            BOARD.store(((t - most as f32 + 1.0) * 100.0).clamp(0.0, 500.0) as u32, Relaxed);
+            let w = read(std::path::Path::new("/sys/class/powercap/intel-rapl-mmio:0/constraint_0_power_limit_uw")).unwrap_or(1e9) / 1e6;
+            if w < 14.0 && !low {
+                let v: Vec<String> = z.iter().map(|z| format!("{} {:.0}", z.0, read(&z.1).unwrap_or(0.0) / 1000.0)).collect();
+                println!("the firmware has lowered the processor's limit to {w:.0} W; the board's sensors: {}", v.join(", "));
+            }
+            low = w < 14.0;
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    });
+}
+/// How long to rest for the board after work that took d.
+pub fn ease(d: Duration) -> Duration { let r = BOARD.load(Relaxed); d * r / (1000 - r) }
