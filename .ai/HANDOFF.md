@@ -16,7 +16,11 @@ reading (branch `radeon`, merged).
 
 The version for Linux laptops with a 4 GB NVIDIA card is in `main` too (merged 2026-12-14). On the owner's ThinkPad P1 it runs at boot as the user
 service `a16`, in place of a llama.cpp launcher (`models-launcher`, disabled), with its settings in a file outside the repository. The Dell runs it the same way.
-Both run the build of 2026-12-22, whose launcher also makes, edits and enlarges pictures on request (FLUX.2 Klein, FLUX.3 Klein, Z-Image-Turbo, Real-ESRGAN).
+Their launchers also make, edit and enlarge pictures on request (FLUX.2 Klein, FLUX.3 Klein, Z-Image-Turbo, Real-ESRGAN).
+
+Since 2026-12-23 both laptops together run Mistral 5 Nano (MXFP4, 92k of context, drafts, pictures). It is in the Dell's launcher beside Qwen4, on the same port; the ThinkPad's part is the
+user service `a16-nano`. One model at a time: each laptop answers 503 for Qwen4 while Nano has its memory. Both need the same build of `a16`. The ThinkPad's own `a16` service (Qwen4) still runs the build
+of 2026-12-22.
 
 ## Recently Completed
 
@@ -28,7 +32,7 @@ Both run the build of 2026-12-22, whose launcher also makes, edits and enlarges 
   what is said below. Its reset timer needs all sensors under 68 degrees, which does not happen while Nano works. New: `heat::board`. In a test of 5,800 tokens read and 4,000 written it stayed at 15 W with SEN2
   at 74 at most, and the rest itself was hardly or not needed: that SEN2 is what the 5 W follow is a guess; the log will tell. Tried and dropped: threads that sleep 5 us at a time while they wait (22 against 23
   tok/s hot, two runs each). Installed on both laptops (before: `a16.before-cache`).
-- 2026-12-23, last: **Nano with 92k of context** (asked for, together with pictures for it).. Changed: `src/gpu/nano.cu` and
+- 2026-12-23, last: **Nano with 92k of context** (asked for, together with pictures for it). Changed: `src/gpu/nano.cu` and
   `pair.rs` (later positions' keys and values in the computer's memory), `src/main.rs` (`nanoctx` up to 128k). How: PROJECT.md, "On two laptops". Installed on both laptops, `nanoctx = 92k` on the Dell (program
   before: `a16.before-92k`). Checked: the same bits past position 2,048 with `A16_NEAR=500` and with `A16_STEP=34`, the same 250 drafted tokens with `A16_NEAR=60`; loads with 92k, short chats as with 64k (27 and
   28 to 29 tok/s); Qwen4's reply on the Dell's port the same as before; 21 unit tests. **Not tested: a long prompt. The owner does that.**
@@ -54,7 +58,7 @@ Both run the build of 2026-12-22, whose launcher also makes, edits and enlarges 
   what to expect: PROJECT.md, "Mistral 5 Nano", "On two laptops". New: `src/gpu/pair.rs`, `src/nanochat.rs`, `scripts/nano.sh`. Changed: `src/nano.rs`, `src/gpu/nano.rs`, `nano.cu`, `nano.ptx`,
   `src/tok.rs` (Mistral's words), `src/chat.rs` (`again`, moved from `glimchat.rs`), `src/pool.rs`, `src/linux.rs`, `src/main.rs`. The mtp- file (3.5 GB, checksum right) is on both laptops.
   A mistake to remember: pinning 29 GB of the Dell's memory locked it up for about 20 minutes (its journal was killed; the owner's service lived on). Test under a guard that ends the program below 1 GB free.
-  Heat sets the speed: `thermald` lowers the processors' long-term limit to 15 or 16 W on both (`/sys/class/powercap/intel-rapl-mmio:0`), on top of the owner's cap of 60% of the clock. The Dell's then ran at
+  Heat sets the speed: the processors' long-term limit falls to 15 or 16 W on both (by `thermald` on the Dell, by the firmware on the ThinkPad; `/sys/class/powercap/intel-rapl-mmio:0`), on top of the owner's cap of 60% of the clock. The Dell's then ran at
   1.2 GHz while reading. After a 6,512-token prompt (111 tok/s) it wrote 15 tok/s. Fewer threads (4+4, 5+4) or a slower beat (40 us) were no better.
   Checked: the same bits for 7, 17 and 256 tokens a pass, and without experts on the cards; the same 250 tokens with and without drafts; KL as in PROJECT.md; one laptop alone as before, to the bit. The tokenizer
   against llama.cpp's on 237,281 tokens of code and mixed scripts: the same. By the API: two turns, two calls at once and their results, a stop string, a client that leaves, the same question twice.
