@@ -43,7 +43,7 @@ impl R<'_> {
 /// (block length, block bytes) of a ggml type
 pub fn block(ty: u32) -> (usize, usize) {
     match ty {
-        0 => (1, 4), 1 | 30 => (1, 2), 3 => (32, 20), 6 => (32, 22), 8 => (32, 34), 12 => (256, 144), 13 => (256, 176), 14 => (256, 210),
+        0 => (1, 4), 1 | 30 => (1, 2), 3 => (32, 20), 6 => (32, 22), 8 => (32, 34), 12 => (256, 144), 13 => (256, 176), 14 => (256, 210), 39 => (32, 17),
         _ => panic!("tensor type {ty} is not one this engine was built for"),
     }
 }

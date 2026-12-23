@@ -55,19 +55,19 @@ unsafe impl Send for Event {}
 unsafe impl Sync for Event {}
 static CU: OnceLock<Option<Cu>> = OnceLock::new();
 /// The card, if this machine has one that can hold the model's dense part and nobody turned it off.
-pub fn cu() -> Option<&'static Cu> { CU.get_or_init(|| match crate::arg("card").is_some_and(|a| a == "off") { true => None, false => Cu::open(false) }).as_ref() }
+pub fn cu() -> Option<&'static Cu> { CU.get_or_init(|| match crate::arg("card").is_some_and(|a| a == "off") { true => None, false => Cu::open(false, PTX) }).as_ref() }
 
 /// `a16 card`: ends well if there is a card to use.
 pub fn look() -> ! {
-    if crate::arg("card").is_none_or(|a| a != "off") { Cu::open(true); }
+    if crate::arg("card").is_none_or(|a| a != "off") { Cu::open(true, PTX); }
     std::process::exit(1)
 }
 const PTX: &str = include_str!("kernels.ptx");
 /// (bytes of free memory on the card below which the engine does without it)
 const LEAST: usize = 3500 << 20;
 impl Cu {
-    /// `look`: ends the program well as soon as it is clear that the card will do.
-    fn open(look: bool) -> Option<Cu> { unsafe {
+    /// The card with these kernels. `look`: ends the program well as soon as it is clear that the card will do.
+    pub fn open(look: bool, code: &'static str) -> Option<Cu> { unsafe {
         let a = Api::open()?;
         let (mut d, mut ctx, mut q, mut q2, mut m) = (0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
         if (a.init)(0) != 0 || (a.device)(&mut d, 0) != 0 { return None; }
@@ -80,13 +80,13 @@ impl Cu {
         ok((a.room)(&mut free, &mut all));
         if free < LEAST { eprintln!("{name}: {} MB of its memory are free, {} are needed (another program uses it?)", free >> 20, LEAST >> 20); return None; }
         if look { std::process::exit(0); }
-        let ptx = CString::new(PTX).unwrap();
+        let ptx = CString::new(code).unwrap();
         let r = (a.module)(&mut m, ptx.as_ptr());
         if r != 0 { eprintln!("{name} can't run this engine's code (CUDA error {r}), so the processor does it all"); return None; }
         ok((a.stream)(&mut q, 0));
         ok((a.stream)(&mut q2, 0));
         let mut f = HashMap::new();
-        for l in PTX.lines().filter(|l| l.starts_with(".visible .entry ")) {
+        for l in code.lines().filter(|l| l.starts_with(".visible .entry ")) {
             let n = l[16..].split('(').next().unwrap();
             let (mut h, c) = (std::ptr::null_mut(), CString::new(n).unwrap());
             ok((a.function)(&mut h, m, c.as_ptr()));

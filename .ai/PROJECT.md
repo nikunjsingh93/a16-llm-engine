@@ -39,6 +39,7 @@ Since 2026-12-21 the launcher on the two NVIDIA laptops (ThinkPad P1; Dell Preci
 | `src/glimmer.rs`, `q4.rs`, `bfatt.rs` | Muse Glimmer 1.5 (ARM only): the forward pass; its 4-bit products; its attention in bf16 |
 | `src/dflash.rs`, `glimrun.rs` | its drafter; reading, the tree of guesses, writing, `a16 glimmer` |
 | `src/glimchat.rs`, `glimeye.rs` | its chat format and side of the server; its vision tower |
+| `src/nano.rs`, `b32.rs`, `src/gpu/nano.rs`, `nano.cu` | Mistral 5 Nano (NVIDIA laptops only): the forward pass and `a16 nano`; its products; its layers on the card |
 | `src/gate.rs`, `paint.rs` | the launcher; pictures on request through stable-diffusion.cpp |
 | `src/load.rs`, `gguf.rs` | weights into this engine's layout; the GGUF reader |
 | `src/pool.rs`, `sys.rs`, `linux.rs` | pinned threads and barriers; Windows calls; the same for Linux |
@@ -246,6 +247,21 @@ Part of the x86-64 Linux build; used if the driver is there and the card fits (`
 - `gpu/eye.rs`: the vision tower, in the long passes' memory. `gpu/heat.rs`: rests when the processor nears `heat=`.
 - 4 threads, `block` at most 2048, at least 5 GB free to start. The launcher asks for 9 GB with a card, 26 without. The engine ends with its launcher.
 - Expected from `accuracy.sh`: KL 0.0886 and 0.0822, top-1 519 and 515 of 600, the same bits for 1, 3 and 4 a pass, one hash for all draft settings.
+
+## Mistral 5 Nano (x86-64 Linux, with or without an NVIDIA card)
+
+`a16 nano <gguf> tokens=<int32 file> [n= step=1..256 dump= from= gen= out= ram=GB card=layers pt=threads]`. Not in the server or the launcher yet; `tok.rs` does not know its word pattern yet.
+
+- The file is ggml-org's MXFP4 GGUF (architecture `nemochonk`), used as it is: nothing is written beside it. 40 blocks over three residual streams, 32 with Gated DeltaProduct
+  (three DeltaNet steps a token; only the first forgets, only the last is read), 8 with attention over the 2,048 best positions, 28 with 10 of 512 experts in a latent width of 768.
+- `b32.rs`: products with the file's own blocks of 32 columns (MXFP4 and Q8_0); the vectors as int8 with a scale for every 32 columns. Each (row, vector) is summed by itself, so any
+  number of tokens a pass gives the same bits, on the card too. The card and the processor do not give each other's bits.
+- On the card (3.5 GB, fits a 4 GB one with 175 MB left): all but the routed experts, attention, the last product and the embeddings. The router and the experts' inputs come from the streams a
+  layer starts with, so the processor does the experts while the card does the rest of the layer. Weights lie in one allocation: the driver rounds each up to 2 MB.
+- `Far`: routed experts in memory, 3.34 MB each, read with O_DIRECT; the most used stay (a use counts half after 100 passes). In passes of 32 tokens on, the layer whose turn is furthest away makes room.
+- `A16_EXACT=1` with `card=0`: vectors not rounded, the reference for accuracy.
+- Expected against that, 160 tokens: KL 0.0027 with the card, 0.0025 without, llama.cpp 0.0034. Against llama.cpp: 0.0034 (311 of 320 the same best token), past position 2,048: 0.0024 (147 of 150).
+- The Dell alone writes 10.8 tok/s with 26.6 of 47.9 GB of experts in memory: experts 37 ms, the last product 26, waiting for the card 13, attention 8, the SSD 6.
 
 ## The built-in Radeon (x86-64 Linux)
 

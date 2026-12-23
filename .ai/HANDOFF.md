@@ -2,7 +2,7 @@
 
 ## Last Updated
 
-Date: 2026-12-22
+Date: 2026-12-23
 Agent: Claude Code (Opus 5.6)
 
 ## Current State
@@ -19,6 +19,30 @@ service `a16`, in place of a llama.cpp launcher (`models-launcher`, disabled), w
 Both run the build of 2026-12-22, whose launcher also makes, edits and enlarges pictures on request (FLUX.2 Klein, FLUX.3 Klein, Z-Image-Turbo, Real-ESRGAN).
 
 ## Recently Completed
+
+- 2026-12-23, night: **Mistral 5 Nano runs in this engine on the Dell alone** (asked for: step 1 of the plan under Next Steps). Branch `nano`. How it works, accuracy and
+  times: PROJECT.md, "Mistral 5 Nano". New: `src/nano.rs`, `src/b32.rs`, `src/gpu/nano.rs`, `nano.cu`, `nano.ptx`. Changed: `src/main.rs` (command `nano`), `src/gguf.rs` (the size of type 39),
+  `src/gpu/cuda.rs` (`Cu::open` takes the kernels), `scripts/ptx.sh` (both files; the script itself was not run, its command was, on the P1), AGENTS, PROJECT.
+  The MXFP4 file is on the Dell beside the other models (53.4 GB, checksum right). Not installed; the services are as they were.
+  Checked against llama.cpp (commit b580dc1, processor) on `tests/text`: 320 tokens, and 150 past position 2,048. Its times there: 58.5 s for 320 tokens, 274.5 s for 2,240;
+  this engine 18.4 s and 71 s (from cold, card used, so not the same conditions).
+  The same bits: 1, 3, 4, 7, 12 and 256 tokens a pass with the card (60 tokens), 7 and 256 past position 2,048, 1, 3 and 256 without the card (40 tokens).
+  Qwen4 on the Dell, the installed build against this one: the same bytes for the 600-token dump, the same first 300 tokens written, with drafts 3 and 0. `accuracy.sh` itself was not run, nor
+  `a16 draw` (no shared kernel was changed). `cargo test --release`: 20 pass on Windows, 21 on the Dell.
+  A mistake to remember: `indexer.proj` is 4 rows of 3,072; read the other way, all is well up to position 2,048 and KL is 0.1 after it. Always check past 2,048 too.
+  On the Dell for the next steps: `~/build/nano` (reference logits, `steps.sh`), `~/build/refdump`, `reftok`, `cmp`, llama.cpp in `~/build/llama-nano`.
+  Not done: the server and launcher, its tokenizer, chat format, drafts, taking back tokens (its state can't yet), the P1.
+
+- 2026-12-23: **one model over both NVIDIA laptops? Research only**, no code changed, nothing installed (asked for: a cluster over Thunderbolt with a bigger model than Qwen4).
+  Candidate: Mistral 5 Nano Preview (GGUF architecture `nemochonk`, 95.2B, 6.7B active; ggml-org's MXFP4 file, 53.4 GB). From its header: 40 blocks (32 Gated DeltaProduct, 8 sparse
+  attention with the 2,048 best), width 3072, three residual streams, 28 blocks with 512 experts of 3.34 MB in a latent width of 768, 10 used and one shared, 4 dense ones. Routed experts 47.9 GB,
+  the rest 5.4 GB (4.6 read each token), so the dense part needs both cards. By calculation a token reads 936 MB of experts.
+  Measured: the link is one lane of 20 Gb/s (JHL7540 in both), 15.3 to 15.7 Gbit/s by TCP. Round trip of 64 B to 8 KB by TCP: median 1,048 us, of 64 KB 175 us; both sides sending
+  at once, 64 B to 24 KB: 128 us, which looks like the driver's interrupt timer (not proven). Memory with 4 threads: Dell 37 GB/s, P1 35. SSD: Dell 2.3 GB/s, P1 3.3.
+  Splitting every layer takes about 72 exchanges a pass, so 9 to 38 ms with today's network driver, about 1 ms at the 7 to 14 us that BoltLink's author measured on this chip.
+  Calculated, not measured: about 23 tok/s without drafts split that way, about 14 with whole layers on each side.
+  Ways to a direct link: the kernel's own USB4STREAM (`thunderbolt_stream`, Linux 7.2 on: the P1 has it, the Dell's 7.0 does not), or BoltLink (outside the kernel, a day old, not reviewed;
+  the P1 has Secure Boot on, so it would have to be signed). Next, only if the owner says so: the plan under Next Steps.
 
 - 2026-12-22: **FLUX.3 Klein, "2k" and upscaling through the launcher** (asked for). `src/paint.rs` (`Kind::Flux3`, `pick`, `Up`, `enlarge`), `src/main.rs` (settings `flux3`,
   `upscaler`), `settings-nvidia.txt`, README, AGENTS; times and how it works: PROJECT.md. No kernel or forward pass changed; `accuracy.sh` was not run. `cargo test --release`
@@ -343,6 +367,8 @@ Earlier in the same session, with the same engine code:
 
 ## Next Steps
 
+- Mistral 5 Nano over both NVIDIA laptops (the owner said yes to step 1): (1) done, above; (2) each layer split over both, by TCP;
+  (3) a direct Thunderbolt link in TCP's place, USB4STREAM first; (4) its draft head, and the launcher. Qwen4 must keep its bits.
 - Pictures: once JoltDesk shows them (its own repository), try one from there and one through the owner's reverse proxy, and see that the link has the public address and https.
 - The NVIDIA version on the second laptop (done 2026-12-18, above): if the owner wants, a lower clock (`max_perf_pct`) there instead of
   `heat=0`, and compare speed and temperature; a picture through the server there was not tried. On the P1 the owner made the lower clock permanent. It runs the v0.1.0 zip's build (checked with `accuracy.sh`, 2026-12-15).

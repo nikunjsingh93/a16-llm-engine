@@ -1,5 +1,7 @@
 #![allow(clippy::missing_safety_doc, clippy::needless_range_loop)]
 mod attn;
+#[cfg(gpu)]
+mod b32;
 #[cfg(target_arch = "aarch64")]
 mod bfatt;
 mod chat;
@@ -33,6 +35,8 @@ mod load;
 #[cfg(target_arch = "aarch64")]
 mod lora;
 mod model;
+#[cfg(gpu)]
+mod nano;
 #[cfg(target_arch = "aarch64")]
 mod npy;
 mod paint;
@@ -284,6 +288,13 @@ fn main() {
         let mut tk: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
         tk.truncate(num("n", tk.len()));
         return glimrun::cli(&std::env::args().nth(2).unwrap(), tk);
+    }
+    #[cfg(gpu)]
+    if std::env::args().nth(1).as_deref() == Some("nano") {
+        let raw = std::fs::read(arg("tokens").unwrap()).unwrap();
+        let mut tk: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        tk.truncate(num("n", tk.len()));
+        return nano::cli(&std::env::args().nth(2).unwrap(), tk, arg);
     }
     if std::env::args().nth(1).as_deref() == Some("kern") {
         return kbench();
