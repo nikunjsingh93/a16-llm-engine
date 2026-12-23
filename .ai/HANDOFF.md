@@ -34,11 +34,16 @@ of 2026-12-22.
   tok/s hot, two runs each). Installed on both laptops (before: `a16.before-cache`).
   **The owner's own chat with it, by the server's log** (JoltDesk, tool calls, 27,600 to 47,700 tokens in 17 minutes): the first request after loading read 27,602 tokens in 212 s (130 tok/s). After it nearly
   all was kept: usually 2 to 5 s before writing, 31 s at most in what was looked at (2,703 new tokens). Reading new parts went at 86 to 107 tok/s, writing mostly at 16 to 22, no slower at 47,000 than at 36,000.
-  So positions past 40,158, whose keys and values lie in the computer's memory, work in use. The ThinkPad stayed at 15 W. Not looked at: whether the answers were right. Still open: 48,000 to 92,000 tokens.
+  So positions past 40,158, whose keys and values lie in the computer's memory, work in use. The ThinkPad stayed at 15 W. Not looked at: whether the answers were right.
+  The same chat went on to 64,782 tokens, with eight screenshots (8,179 tokens) in it: writing mostly 15 to 20 tok/s, reading new parts 87 down to 68. Still open: 65,000 to 92,000 tokens. A new picture takes about 16 s, once;
+  the log counts that as reading, so a request with one shows about 40 tok/s.
+  **Still slow after a rest**: a new chat after 12 minutes without requests began at 100 tok/s reading and 17 writing (141 ms a pass; 60 to 70 cool). The Dell's processor was at 77 degrees, far under its 99, and still held to
+  16 W. Not known: whether `thermald` goes by another sensor (STG1 stood at 80) or did not raise the limit again. To try, by the owner (sudo): restart `thermald` while nothing runs and read the limit. No page faults and hardly
+  any waiting for the disk then, so memory was not it.
 - 2026-12-23, last: **Nano with 92k of context** (asked for, together with pictures for it). Changed: `src/gpu/nano.cu` and
   `pair.rs` (later positions' keys and values in the computer's memory), `src/main.rs` (`nanoctx` up to 128k). How: PROJECT.md, "On two laptops". Installed on both laptops, `nanoctx = 92k` on the Dell (program
   before: `a16.before-92k`). Checked: the same bits past position 2,048 with `A16_NEAR=500` and with `A16_STEP=34`, the same 250 drafted tokens with `A16_NEAR=60`; loads with 92k, short chats as with 64k (27 and
-  28 to 29 tok/s); Qwen4's reply on the Dell's port the same as before; 21 unit tests. Used by the owner up to 47,700 tokens (above); not yet beyond.
+  28 to 29 tok/s); Qwen4's reply on the Dell's port the same as before; 21 unit tests. Used by the owner up to 64,800 tokens (above); not yet beyond.
 - 2026-12-23, last: **Nano reads pictures** (asked for; the owner agreed to the 1.83 GB `mmproj-` download, checksum right). New: `src/gpu/nanoeye.rs`; changed: `nano.cu`, `pair.rs`, `nanochat.rs`, `serve.rs`
   (`About::size`), `image.rs` (`cubic`), `main.rs`. How: PROJECT.md. Installed on both laptops (program before: `a16.before-nano-pictures`). Checked against llama.cpp with the vision file expanded to f32: rows' cosine
   0.99999 on average (least 0.9997) without resizing, 0.9998 (0.964) with it; the logits of the text after a picture: KL 0.017, where llama.cpp's own int8 tower gives 0.048. Through the launcher: a headline read, a second
@@ -416,7 +421,7 @@ Earlier in the same session, with the same engine code:
 
 ## Next Steps
 
-- Mistral 5 Nano over both NVIDIA laptops: a chat that fills 92k (the owner tests it). A direct Thunderbolt link in TCP's place would now save
+- Mistral 5 Nano over both NVIDIA laptops: a chat that fills 92k (the owner tests it; 64,800 tokens so far). Why the Dell stays at 16 W when it has cooled to 77 degrees. A direct Thunderbolt link in TCP's place would now save
   little: swaps wait mostly for the other side's work.
 - Pictures: once JoltDesk shows them (its own repository), try one from there and one through the owner's reverse proxy, and see that the link has the public address and https.
 - The NVIDIA version on the second laptop (done 2026-12-18, above): if the owner wants, a lower clock (`max_perf_pct`) there instead of
