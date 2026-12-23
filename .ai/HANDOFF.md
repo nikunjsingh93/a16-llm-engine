@@ -20,6 +20,18 @@ Both run the build of 2026-12-22, whose launcher also makes, edits and enlarges 
 
 ## Recently Completed
 
+- 2026-12-23, morning: **Mistral 5 Nano over both NVIDIA laptops, with drafts, a server and chat** (asked for: steps 2 and 4 of the plan, and faster reading). Branch `nano`. How it works, speeds and
+  what to expect: PROJECT.md, "Mistral 5 Nano", "On two laptops". New: `src/gpu/pair.rs`, `src/nanochat.rs`, `scripts/nano.sh`. Changed: `src/nano.rs`, `src/gpu/nano.rs`, `nano.cu`, `nano.ptx`,
+  `src/tok.rs` (Mistral's words), `src/chat.rs` (`again`, moved from `glimchat.rs`), `src/pool.rs`, `src/linux.rs`, `src/main.rs`. The mtp- file (3.5 GB, checksum right) is on both laptops.
+  A mistake to remember: pinning 29 GB of the Dell's memory locked it up for about 20 minutes (its journal was killed; the owner's service lived on). Test under a guard that ends the program below 1 GB free.
+  Heat sets the speed: `thermald` lowers the processors' long-term limit to 15 or 16 W on both (`/sys/class/powercap/intel-rapl-mmio:0`), on top of the owner's cap of 60% of the clock. The Dell's then ran at
+  1.2 GHz while reading. After a 6,512-token prompt (111 tok/s) it wrote 15 tok/s. Fewer threads (4+4, 5+4) or a slower beat (40 us) were no better.
+  Checked: the same bits for 7, 17 and 256 tokens a pass, and without experts on the cards; the same 250 tokens with and without drafts; KL as in PROJECT.md; one laptop alone as before, to the bit. The tokenizer
+  against llama.cpp's on 237,281 tokens of code and mixed scripts: the same. By the API: two turns, two calls at once and their results, a stop string, a client that leaves, the same question twice.
+  Qwen4 against the installed build: the same 600-token dump, 300 written tokens (drafts 3 and 0) and tokenizer; `accuracy.sh` on the Dell gives the expected numbers. `cargo test --release`: 20 pass on Windows, 21 on
+  the Dell. `glimchat.rs` was only compiled, not run. The chat page loads with Nano (through an ssh tunnel), but chats were tried by the API only.
+  Not installed. The build is in `~/build/nano` on both (`run/scripts/nano.sh`). Not done: the launcher (loading on request, a key, other machines), the P1 as the first computer, contexts filled past 6,600 tokens.
+
 - 2026-12-23, night: **Mistral 5 Nano runs in this engine on the Dell alone** (asked for: step 1 of the plan under Next Steps). Branch `nano`. How it works, accuracy and
   times: PROJECT.md, "Mistral 5 Nano". New: `src/nano.rs`, `src/b32.rs`, `src/gpu/nano.rs`, `nano.cu`, `nano.ptx`. Changed: `src/main.rs` (command `nano`), `src/gguf.rs` (the size of type 39),
   `src/gpu/cuda.rs` (`Cu::open` takes the kernels), `scripts/ptx.sh` (both files; the script itself was not run, its command was, on the P1), AGENTS, PROJECT.
@@ -367,8 +379,8 @@ Earlier in the same session, with the same engine code:
 
 ## Next Steps
 
-- Mistral 5 Nano over both NVIDIA laptops (the owner said yes to step 1): (1) done, above; (2) each layer split over both, by TCP;
-  (3) a direct Thunderbolt link in TCP's place, USB4STREAM first; (4) its draft head, and the launcher. Qwen4 must keep its bits.
+- Mistral 5 Nano over both NVIDIA laptops: the launcher (load on request, only while Qwen4 is out of memory on both), if the owner wants it. A direct Thunderbolt link in TCP's place would now save
+  little: swaps wait mostly for the other side's work.
 - Pictures: once JoltDesk shows them (its own repository), try one from there and one through the owner's reverse proxy, and see that the link has the public address and https.
 - The NVIDIA version on the second laptop (done 2026-12-18, above): if the owner wants, a lower clock (`max_perf_pct`) there instead of
   `heat=0`, and compare speed and temperature; a picture through the server there was not tried. On the P1 the owner made the lower clock permanent. It runs the v0.1.0 zip's build (checked with `accuracy.sh`, 2026-12-15).

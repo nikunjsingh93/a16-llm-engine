@@ -37,6 +37,8 @@ mod lora;
 mod model;
 #[cfg(gpu)]
 mod nano;
+#[cfg(gpu)]
+mod nanochat;
 #[cfg(target_arch = "aarch64")]
 mod npy;
 mod paint;
@@ -290,6 +292,10 @@ fn main() {
         return glimrun::cli(&std::env::args().nth(2).unwrap(), tk);
     }
     #[cfg(gpu)]
+    if std::env::args().nth(1).as_deref() == Some("nano-help") {
+        return nano::pair::help(&std::env::args().nth(2).unwrap(), &arg("at").expect("at=<address>:<port>"), num("ram", 0) * 1_000_000_000, num("pt", nanochat::threads()), nanochat::drafter(&std::env::args().nth(2).unwrap()).as_deref());
+    }
+    #[cfg(gpu)]
     if std::env::args().nth(1).as_deref() == Some("nano") {
         let raw = std::fs::read(arg("tokens").unwrap()).unwrap();
         let mut tk: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
@@ -340,6 +346,10 @@ fn main() {
             sys::follow(p);
         }
         read_settings();
+        #[cfg(gpu)]
+        if nano::is(&gguf::Gguf::open(std::path::Path::new(&path))) {
+            return nanochat::serve(&path, num("ctx", 16384), num("port", 8190) as u16);
+        }
         #[cfg(target_arch = "aarch64")]
         if glimmer::is(&gguf::Gguf::open(std::path::Path::new(&path))) {
             return glimchat::serve(std::path::Path::new(&path), num("ctx", 32768), num("port", 8190) as u16, num("most", 1024).clamp(64, 4096));

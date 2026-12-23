@@ -29,18 +29,18 @@ pub fn fit(cu: &Cu, g: &Gguf) -> usize {
     (0..L).take_while(|&l| { let n = size(g, l); let ok = n <= room; room = room.saturating_sub(n); ok }).count()
 }
 /// One piece of the card's memory, handed out in parts: the driver would round each up to 2 MB.
-struct Room { cu: &'static Cu, at: Cell<u64>, end: u64 }
+pub(super) struct Room { cu: &'static Cu, pub(super) at: Cell<u64>, pub(super) end: u64 }
 impl Room {
-    fn new(cu: &'static Cu, n: usize) -> Room { let p = cu.alloc(n); Room { cu, at: Cell::new(p), end: p + n as u64 } }
-    fn alloc(&self, n: usize) -> u64 {
+    pub(super) fn new(cu: &'static Cu, n: usize) -> Room { let p = cu.alloc(n); Room { cu, at: Cell::new(p), end: p + n as u64 } }
+    pub(super) fn alloc(&self, n: usize) -> u64 {
         let p = self.at.get();
         self.at.set(p + n.next_multiple_of(256) as u64);
         assert!(self.at.get() <= self.end, "the card's part is too small");
         p
     }
-    fn put(&self, v: &[f32]) -> u64 { let p = self.alloc(v.len() * 4); self.cu.up(p, v); p }
+    pub(super) fn put(&self, v: &[f32]) -> u64 { let p = self.alloc(v.len() * 4); self.cu.up(p, v); p }
 }
-struct W { w: u64, s: u64, rows: usize, cols: usize }
+pub(super) struct W { w: u64, s: u64, pub(super) rows: usize, pub(super) cols: usize }
 struct Rd { w: u64, norm: u64 }
 struct CRec { p: Vec<(W, usize)>, out: W, conv: u64, dt: u64, a: u64, norm: u64, s: u64, past: u64 }
 struct CMoe { read: Rd, router: u64, down: W, up: W }
@@ -49,39 +49,49 @@ struct CL { read: Rd, write: u64, rec: Option<CRec>, ffn: Option<CFfn> }
 pub struct Card {
     cu: &'static Cu, l: Vec<CL>, head: Rd,
     // on the card: streams, an input (int8, scales, f32), products, DeltaProduct's parts, a feed-forward's middle, outputs
-    x: u64, q: u64, qs: u64, o: u64, big: u64, qk: u64, kq: u64, v: u64, ab: u64, mid: u64, mq: u64, ms: u64, u: u64, u2: u64, lg: u64, la: u64,
+    x: u64, q: u64, qs: u64, o: u64, big: u64, qk: u64, v: u64, ab: u64, mid: u64, mq: u64, ms: u64, u: u64, u2: u64, lg: u64, la: u64,
     /// this machine's side of what goes to and fro
     hx: P<f32>, hu: P<f32>, hq: P<i8>, hs: P<f32>, routed: Event, asked: Event,
 }
 unsafe impl Sync for Card {}
 unsafe impl Send for Card {}
 
-/// A Q8_0 matrix onto the card: words of 4 columns, all rows of one after the other, and the scales alike.
-fn put(cu: &Room, g: &Gguf, n: &str, stage: P<u8>) -> W {
-    let t = g.tensor(n);
-    assert!(t.ty == b32::Q8, "{n}: type {}", t.ty);
-    let (d, rows, cols, rb) = (g.data(t), t.rows, t.cols, t.cols / 32 * 34);
-    let (w, s) = (P(stage.0 as *mut u32), P(stage.at(rows * cols) as *mut u16));
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    std::thread::scope(|sc| for _ in 0..4 { sc.spawn(|| {
-        let (w, s) = (&w, &s);
-        loop {
-            let r0 = next.fetch_add(64, Relaxed);
-            if r0 >= rows { break; }
-            let r1 = (r0 + 64).min(rows);
-            for b in 0..cols / 32 {
-                for r in r0..r1 { unsafe {
-                    let p = d.as_ptr().add(r * rb + b * 34);
-                    *s.at(b * rows + r) = (p as *const u16).read_unaligned();
-                    for k in 0..8 { *w.at((b * 8 + k) * rows + r) = (p.add(2 + k * 4) as *const u32).read_unaligned(); }
-                } }
+/// Q8_0 matrices onto the card as one, these rows of each and these columns: words of 4 columns, all rows of one after the
+/// other, and the scales alike.
+pub(super) fn put(cu: &Room, g: &Gguf, parts: &[(String, usize, usize)], (c0, c1): (usize, usize), stage: P<u8>) -> W {
+    let parts: Vec<_> = parts.iter().map(|(n, r0, r1)| { let t = g.tensor(n); assert!(t.ty == b32::Q8, "{n}: type {}", t.ty); (t, *r0, (*r1).min(t.rows)) }).collect();
+    let (rows, b0, b1) = (parts.iter().map(|p| p.2 - p.1).sum::<usize>(), c0 / 32, c1.min(parts[0].0.cols) / 32);
+    let (cols, w, s) = ((b1 - b0) * 32, P(stage.0 as *mut u32), P(stage.at(rows * (b1 - b0) * 32) as *mut u16));
+    let mut at = 0;
+    for &(t, r0, r1) in &parts {
+        let (d, rb) = (&g.data(t)[r0 * t.cols / 32 * 34..], t.cols / 32 * 34);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|sc| for _ in 0..4 { sc.spawn(|| {
+            let (w, s) = (&w, &s);
+            loop {
+                let a = next.fetch_add(64, Relaxed);
+                if a >= r1 - r0 { break; }
+                for b in b0..b1 {
+                    for r in a..(a + 64).min(r1 - r0) { unsafe {
+                        let p = d.as_ptr().add(r * rb + b * 34);
+                        *s.at((b - b0) * rows + at + r) = (p as *const u16).read_unaligned();
+                        for k in 0..8 { *w.at(((b - b0) * 8 + k) * rows + at + r) = (p.add(2 + k * 4) as *const u32).read_unaligned(); }
+                    } }
+                }
             }
-        }
-    }); });
+        }); });
+        at += r1 - r0;
+    }
     let o = W { w: cu.alloc(rows * cols), s: cu.alloc(rows * cols / 16), rows, cols };
     unsafe { cu.cu.up(o.w, w.sl(0, rows * cols / 4)); cu.cu.up(o.s, s.sl(0, rows * cols / 32)); }
-    g.done(t);
+    for (t, ..) in &parts { g.done(t); }
     o
+}
+/// o = w times the n rows in q (int8, scales in s), `ys` numbers a row
+pub(super) fn product(cu: &Cu, w: &W, q: u64, s: u64, o: u64, ys: usize, n: usize) {
+    let a = |t: usize| [w.w, w.s, q + (t * w.cols) as u64, s + (t * w.cols / 8) as u64, o + (t * ys * 4) as u64, w.rows as u64, w.cols as u64 / 4, ys as u64, n as u64];
+    if n > 8 { return cu.go("nm", w.rows.div_ceil(64), n.div_ceil(64), 256, &a(0)); }
+    for t in (0..n).step_by(4) { cu.go(["nv_1", "nv_2", "nv_3", "nv_4"][(n - t).min(4) - 1], w.rows.div_ceil(256), 1, 256, &a(t)[..8]); }
 }
 impl Card {
     pub(super) fn new(cu: &'static Cu, g: &Gguf, l: &[Layer], head: &Read) -> Card {
@@ -91,11 +101,11 @@ impl Card {
         let read = |r: &Read| Rd { w: ro.put(&r.w), norm: ro.put(&r.norm) };
         let write = |w: &Write| ro.put(&[&w.mix[..], &w.w[..]].concat());
         let l = l.iter().enumerate().map(|(i, l)| {
-            let w = |s: &str| put(&ro, g, &format!("blk.{i}.{s}.weight"), stage);
+            let w = |s: &str| put(&ro, g, &[(format!("blk.{i}.{s}.weight"), 0, usize::MAX)], (0, usize::MAX), stage);
             let rec = match &l.tok {
                 Tok::R(r) => {
                     let p = [("attn_q", 0), ("attn_k", D), ("attn_v", 4 * D), ("attn_gate", C), ("ssm_beta", C + H * 64), ("ssm_alpha", C + H * 64 + H * R)];
-                    Some(CRec { p: p.map(|(n, o)| (w(n), o)).into(), out: w("attn_output"), conv: ro.put(&r.conv), dt: ro.put(&r.dt), a: ro.put(&r.a), norm: ro.put(&r.norm), s: ro.alloc(H * 64 * 128 * 4), past: ro.alloc(3 * C * 4) })
+                    Some(CRec { p: p.map(|(n, o)| (w(n), o)).into(), out: w("attn_output"), conv: ro.put(&r.conv), dt: ro.put(&r.dt), a: ro.put(&r.a), norm: ro.put(&r.norm), s: ro.alloc(H * 64 * 128 * 4), past: ro.alloc(8 * C * 4) })
                 }
                 Tok::A(_) => None,
             };
@@ -114,7 +124,7 @@ impl Card {
         let bufs = Room::new(cu, BUFS);
         let f = |n: usize| bufs.alloc(n * 4);
         let c = Card {
-            cu, l, head: read(head), x: f(m * S * D), q: f(m * D / 4), qs: f(m * D / 32), o: f(m * D), big: f(m * Y), qk: f(m * H * 4 * 128), kq: f(m * H), v: f(m * H * R * 64), ab: f(m * H * 4),
+            cu, l, head: read(head), x: f(m * S * D), q: f(m * D / 4), qs: f(m * D / 32), o: f(m * D), big: f(m * Y), qk: f(m * H * 4 * 128), v: f(m * H * R * 64), ab: f(m * H * 4),
             mid: f(m * FF), mq: f(m * FF / 4), ms: f(m * FF / 32), u: f(m * D), u2: f(m * D), lg: f(m * NE), la: f(m * LAT),
             hx: P(cu.host(m * S * D)), hu: P(cu.host(m * D)), hq: P(cu.host(m * LAT)), hs: P(cu.host(m * LAT / 32)), routed: cu.event(), asked: cu.event(),
         };
@@ -123,12 +133,7 @@ impl Card {
     }
     /// Lets the card write to these buffers by itself.
     pub(super) fn pin(&self, v: &[(P<f32>, usize)]) { for (p, n) in v { assert!(self.cu.pin(p.0 as *mut u8, n * 4), "can't pin memory"); } }
-    /// o = w times the n rows in q (int8, scales in s), `ys` numbers a row
-    fn product(&self, w: &W, q: u64, s: u64, o: u64, ys: usize, n: usize) {
-        let a = |t: usize| [w.w, w.s, q + (t * w.cols) as u64, s + (t * w.cols / 8) as u64, o + (t * ys * 4) as u64, w.rows as u64, w.cols as u64 / 4, ys as u64, n as u64];
-        if n > 8 { return self.cu.go("nm", w.rows.div_ceil(64), n.div_ceil(64), 256, &a(0)); }
-        for t in (0..n).step_by(4) { self.cu.go(["nv_1", "nv_2", "nv_3", "nv_4"][(n - t).min(4) - 1], w.rows.div_ceil(256), 1, 256, &a(t)[..8]); }
-    }
+    fn product(&self, w: &W, q: u64, s: u64, o: u64, ys: usize, n: usize) { product(self.cu, w, q, s, o, ys, n); }
     fn read(&self, r: &Rd, o: u64, n: usize) { self.cu.go("nread", n, 1, 96, &[self.x, r.w, r.norm, o, self.q, self.qs]); }
     /// The card's layers, the streams of the tokens' embeddings being in b.x. Leaves the streams there if other layers follow,
     /// else the last product's inputs in b.a. How many attention layers it went through.
@@ -153,10 +158,10 @@ impl Card {
             }
             if let (Some(r), true) = (&c.rec, first) {
                 for (w, o) in &r.p { self.product(w, self.q, self.qs, self.big + *o as u64 * 4, Y, n); }
-                cu.go("nconv", n, H, 128, &[self.big, r.past, r.conv, r.dt, r.a, self.qk, self.kq, self.v, self.ab, base as u64]);
-                cu.go("ndelta", H, 1, 128, &[r.s, self.qk, self.kq, self.v, self.ab, self.mid, n as u64]);
-                cu.go("nout", n, H, 64, &[self.mid, self.big, r.norm, self.mq, self.ms]);
-                for t in n.saturating_sub(3)..n { cu.copy(r.past + ((base + t) % 3 * C * 4) as u64, self.big + (t * Y * 4) as u64, C * 4); }
+                cu.go("nconv_24", n, H, 128, &[self.big, r.past, r.conv, r.dt, r.a, self.qk, self.v, self.ab, base as u64]);
+                cu.go("ndelta_24", H, 1, 128, &[r.s, self.qk, self.v, self.ab, self.mid, n as u64, 0]);
+                cu.go("nout_24", n, H, 64, &[self.mid, self.big, r.norm, self.mq, self.ms]);
+                for t in n.saturating_sub(3)..n { cu.copy(r.past + ((base + t) % 8 * C * 4) as u64, self.big + (t * Y * 4) as u64, C * 4); }
                 self.product(&r.out, self.mq, self.ms, self.u, D, n);
             }
             if let Tok::A(r) = &l.tok {
@@ -175,12 +180,12 @@ impl Card {
                 if first { cu.send(self.u, self.hu.0, n * D); }
                 lap(3);
             }
-            if first { cu.go("nwrite", n, 1, 256, &[self.x, c.write, self.u, 0]); }
+            if first { cu.go("nwrite", n, 1, 256, &[self.x, c.write, self.u, 0, 0]); }
             if let Some(f) = &c.ffn {
                 if first {
                     self.read(&f.read, 0, n);
                     self.product(&f.up, self.q, self.qs, self.mid, f.up.rows, n);
-                    cu.go("nact", n, f.up.rows / 4096, 128, &[self.mid, self.mq, self.ms, f.up.rows as u64]);
+                    cu.go("nact", n, f.up.rows / 2048, 64, &[self.mid, self.mq, self.ms, f.up.rows as u64]);
                     self.product(&f.down, self.mq, self.ms, self.u, D, n);
                 }
                 if let (Some(m), Some(c)) = (l.ffn.as_ref().unwrap().moe.as_ref(), &f.moe) {
@@ -200,7 +205,7 @@ impl Card {
                     }
                     th.barrier();
                 }
-                if first { cu.go("nwrite", n, 1, 256, &[self.x, f.write, self.u, if f.moe.is_some() { self.u2 } else { 0 }]); }
+                if first { cu.go("nwrite", n, 1, 256, &[self.x, f.write, self.u, 0, if f.moe.is_some() { self.u2 } else { 0 }]); }
             }
             if let (Some(s), true) = (seen, first) {
                 cu.fetch(self.hx.0, self.x + ((n - 1) * S * D * 4) as u64, S * D);

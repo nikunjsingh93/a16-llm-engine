@@ -40,6 +40,7 @@ Since 2026-12-21 the launcher on the two NVIDIA laptops (ThinkPad P1; Dell Preci
 | `src/dflash.rs`, `glimrun.rs` | its drafter; reading, the tree of guesses, writing, `a16 glimmer` |
 | `src/glimchat.rs`, `glimeye.rs` | its chat format and side of the server; its vision tower |
 | `src/nano.rs`, `b32.rs`, `src/gpu/nano.rs`, `nano.cu` | Mistral 5 Nano (NVIDIA laptops only): the forward pass and `a16 nano`; its products; its layers on the card |
+| `src/gpu/pair.rs`, `src/nanochat.rs` | Nano on two laptops; its chat format and side of the server |
 | `src/gate.rs`, `paint.rs` | the launcher; pictures on request through stable-diffusion.cpp |
 | `src/load.rs`, `gguf.rs` | weights into this engine's layout; the GGUF reader |
 | `src/pool.rs`, `sys.rs`, `linux.rs` | pinned threads and barriers; Windows calls; the same for Linux |
@@ -250,7 +251,8 @@ Part of the x86-64 Linux build; used if the driver is there and the card fits (`
 
 ## Mistral 5 Nano (x86-64 Linux, with or without an NVIDIA card)
 
-`a16 nano <gguf> tokens=<int32 file> [n= step=1..256 dump= from= gen= out= ram=GB card=layers pt=threads]`. Not in the server or the launcher yet; `tok.rs` does not know its word pattern yet.
+Tests: `a16 nano <gguf> tokens=<int32 file> [n= step=1..256 dump= from= gen= out= ram=GB card=layers pt=threads]`, on two laptops also `peer= next= draft=`. The server and chat take two
+laptops (`scripts/nano.sh`, `a16 serve <gguf> peer=`, `a16 nano-help`); not in the launcher yet. No pictures, no JSON schemas.
 
 - The file is ggml-org's MXFP4 GGUF (architecture `nemochonk`), used as it is: nothing is written beside it. 40 blocks over three residual streams, 32 with Gated DeltaProduct
   (three DeltaNet steps a token; only the first forgets, only the last is read), 8 with attention over the 2,048 best positions, 28 with 10 of 512 experts in a latent width of 768.
@@ -262,6 +264,24 @@ Part of the x86-64 Linux build; used if the driver is there and the card fits (`
 - `A16_EXACT=1` with `card=0`: vectors not rounded, the reference for accuracy.
 - Expected against that, 160 tokens: KL 0.0027 with the card, 0.0025 without, llama.cpp 0.0034. Against llama.cpp: 0.0034 (311 of 320 the same best token), past position 2,048: 0.0024 (147 of 150).
 - The Dell alone writes 10.8 tok/s with 26.6 of 47.9 GB of experts in memory: experts 37 ms, the last product 26, waiting for the card 13, attention 8, the SSD 6.
+
+**On two laptops** (`src/gpu/pair.rs`; 2026-12-23): the Dell (first: server, tokens, sampling) and the P1 over Thunderbolt.
+
+- Both keep the three streams and run every layer. Each card computes half of the heads and half of every feed-forward; the halves are swapped by TCP. Each routed expert is run by one side; the sums
+  are added as i64 in steps of 2^-32, so it doesn't matter to a bit who runs what, how many tokens a pass has, or what is on the cards.
+- `Link`: Thunderbolt's network driver holds small packets back, so a thread on each side sends 64 bytes every 15 us on a second connection: a question and answer take 45 us, not 700. MTU 1500.
+  One lane of 20 Gb/s, 1.5 GB/s each way at once. A second cable is no help: with this chip's firmware the driver drops the first connection (`icm_tr_xdomain_connected`).
+- `Dir`, the same on both sides, knows which side has which expert. It moves work to the less busy processor and the most used experts to the cards. `<gguf>.uses` notes how much each was used.
+- `Hot`: experts on the cards (the same bits). In passes of 16 tokens on, each side also sends its most wanted ones to its card, as many as are done before its processor is. How long that takes is
+  timed at the start: 0.53 ms each on the Dell (8 lanes), 0.42 on the P1 (16; probably held back by the copy in memory).
+- **Never pin the experts' memory** (`Cu::pin` of 29 of the Dell's 31 GB): the system had nothing left, killed its journal, and answered nobody for about 20 minutes. They go through four small pinned buffers.
+- Drafts: the draft layer from the mtp- file (layer 40; split like the others), or repeats of the text (`Look`); up to 3 a pass, fewer when unsure (`A16_UNSURE`, 0.4). Written text is the same without.
+- Steps back: the last pass's tokens (`keep`), or to the one kept state, before a prompt's last token (`mark`, `rewind`). Any other change of the chat's start is read again.
+- The context's keys lie on the cards, beside the experts: room for 234 + 231 with 8k, 125 + 122 with 32k.
+- `src/nanochat.rs`: the format of the file's template. "xhigh" is its max; "off" is ours: low, with an empty thought.
+- `A16_USES=<file>`, `A16_KEEP=0` (don't write it), `A16_HOT=<most on a card>`, `A16_SWAPS`, `A16_MOST`, `A16_BEAT` (us): for tests.
+- Expected: KL against llama.cpp 0.0031 (315 of 320), past position 2,048 0.0027 (145 of 150).
+- Speeds: chat replies 25 to 35 tok/s (six short ones), a code text 34, a well-known novel 54 (nearly all drafts right). Reading: 600 tokens 195 tok/s, 2,240 tokens 152, 100 tokens about 100.
 
 ## The built-in Radeon (x86-64 Linux)
 

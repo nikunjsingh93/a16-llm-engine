@@ -8,7 +8,15 @@ unsafe extern "C" {
     fn setpriority(which: c_int, who: u32, nice: c_int) -> c_int;
     fn prctl(op: c_int, a: usize, b: usize, c: usize, d: usize) -> c_int;
     fn getppid() -> c_int;
+    fn setsockopt(s: c_int, level: c_int, name: c_int, v: *const c_int, n: u32) -> c_int;
     fn posix_fadvise(fd: c_int, off: c_long, n: c_long, advice: c_int) -> c_int;
+}
+/// A connection for short messages: look for them without waiting for an interrupt, and confirm them at once.
+#[allow(dead_code)]
+pub fn quick(s: &std::net::TcpStream) {
+    use std::os::fd::AsRawFd;
+    // SO_BUSY_POLL (us), TCP_QUICKACK
+    for (level, name, v) in [(1, 46, 50), (6, 12, 1)] { unsafe { setsockopt(s.as_raw_fd(), level, name, &v, 4); } }
 }
 const FAILED: *mut c_void = usize::MAX as *mut c_void;
 

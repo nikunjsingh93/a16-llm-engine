@@ -11,8 +11,14 @@ pub struct Tok {
     text: Vec<Vec<u8>>,
     byte: [u32; 256],
     special: Vec<bool>,
-    /// words as Muse Glimmer cuts them
-    glimmer: bool,
+    how: How,
+}
+/// How text is cut into words: as Qwen, Muse Glimmer or Mistral do.
+#[derive(Clone, Copy, PartialEq)]
+enum How {
+    Qwen,
+    Glimmer,
+    Tekken,
 }
 fn flags(c: char) -> u8 {
     RANGES[RANGES.partition_point(|&(s, _)| s <= c as u32) - 1].1
@@ -70,12 +76,14 @@ fn words(s: &str) -> Vec<(usize, usize)> {
 /// The words of GPT-4o's pattern, where only the ASCII letters have a case: letters end before a capital that follows a
 /// small one, and take an English ending ('s, 'll) with them; up to three digits; other signs with the line breaks and
 /// slashes after them; line breaks; spaces.
-fn words_glimmer(s: &str) -> Vec<(usize, usize)> {
+/// Mistral's (`tekken`): the same, but all letters have their case, there are no English endings, and digits are grouped
+/// by three from the right.
+fn words_case(s: &str, tekken: bool) -> Vec<(usize, usize)> {
     let cs: Vec<(usize, char, u8)> = s.char_indices().map(|(i, c)| (i, c, flags(c))).collect();
     let n = cs.len();
     let (num, let_) = (|i: usize| cs[i].2 & 2 != 0, |i: usize| cs[i].2 & 4 != 0);
-    let up = |i: usize| cs[i].2 & 20 != 0 && !cs[i].1.is_ascii_lowercase();
-    let low = |i: usize| cs[i].2 & 20 != 0 && !cs[i].1.is_ascii_uppercase();
+    let up = |i: usize| cs[i].2 & 20 != 0 && !if tekken { small(cs[i].1) } else { cs[i].1.is_ascii_lowercase() };
+    let low = |i: usize| cs[i].2 & 20 != 0 && !if tekken { large(cs[i].1) } else { cs[i].1.is_ascii_uppercase() };
     let ws = |i: usize| cs[i].1.is_whitespace();
     let nl = |i: usize| matches!(cs[i].1, '\r' | '\n');
     let run = |mut i: usize, f: &dyn Fn(usize) -> bool| {
@@ -91,6 +99,9 @@ fn words_glimmer(s: &str) -> Vec<(usize, usize)> {
     };
     let caps = |k: usize| Some(run(k, &up)).filter(|&u| u > k);
     let ending = |i: usize| {
+        if tekken {
+            return i;
+        }
         let c = |k: usize| if i + k < n { cs[i + k].1.to_ascii_lowercase() } else { '\0' };
         match (c(0), c(1), c(2)) {
             ('\'', 's' | 't' | 'm' | 'd', _) => i + 2,
@@ -107,7 +118,8 @@ fn words_glimmer(s: &str) -> Vec<(usize, usize)> {
         let end = if let Some(e) = word(&mixed).or_else(|| word(&caps)) {
             ending(e)
         } else if num(i) {
-            run(i, &num).min(i + 3)
+            let e = run(i, &num);
+            if tekken { i + (e - i + 2) % 3 + 1 } else { e.min(i + 3) }
         } else {
             let k = i + (cs[i].1 == ' ') as usize;
             let e = run(k, &|i| !ws(i) && !let_(i) && !num(i));
@@ -126,6 +138,16 @@ fn words_glimmer(s: &str) -> Vec<(usize, usize)> {
         i = end;
     }
     out
+}
+/// Whether a letter is of the category Ll. (Rust's own test also takes letters that are only written small, as \u{aa}.)
+fn small(c: char) -> bool {
+    let only = matches!(c as u32, 0xAA | 0xBA | 0x2B0..=0x2B8 | 0x2C0..=0x2C1 | 0x2E0..=0x2E4 | 0x345 | 0x37A | 0x10FC | 0x1D2C..=0x1D6A | 0x1D78 | 0x1D9B..=0x1DBF
+        | 0x2071 | 0x207F | 0x2090..=0x209C | 0x2C7C..=0x2C7D | 0xA69C..=0xA69D | 0xA770 | 0xA7F2..=0xA7F4 | 0xA7F8..=0xA7F9 | 0xAB5C..=0xAB5F | 0xAB69 | 0x10780..=0x107BA | 0x1E030..=0x1E06D);
+    c.is_lowercase() && !only
+}
+/// Whether a letter is of the category Lu or Lt.
+fn large(c: char) -> bool {
+    c.is_uppercase() || matches!(c as u32, 0x1C5 | 0x1C8 | 0x1CB | 0x1F2 | 0x1F88..=0x1F8F | 0x1F98..=0x1F9F | 0x1FA8..=0x1FAF | 0x1FBC | 0x1FCC | 0x1FFC)
 }
 impl Tok {
     pub fn new(g: &Gguf) -> Tok {
@@ -176,8 +198,12 @@ impl Tok {
                 ranks.entry((x, y)).or_insert((r as u32, z));
             }
         }
-        let glimmer = matches!(g.kv.get("tokenizer.ggml.pre"), Some(V::S(p)) if p == b"inkling2");
-        Tok { ids, ranks, text, byte, special, glimmer }
+        let how = match g.kv.get("tokenizer.ggml.pre") {
+            Some(V::S(p)) if p == b"inkling2" => How::Glimmer,
+            Some(V::S(p)) if p == b"tekken-num3" => How::Tekken,
+            _ => How::Qwen,
+        };
+        Tok { ids, ranks, text, byte, special, how }
     }
     /// The id of a marker such as `<|im_end|>`.
     pub fn marker(&self, s: &str) -> u32 {
@@ -193,7 +219,7 @@ impl Tok {
     }
     /// Plain text to tokens: what reads like a marker stays text.
     pub fn encode(&self, s: &str, out: &mut Vec<u32>) {
-        for (a, b) in if self.glimmer { words_glimmer(s) } else { words(s) } {
+        for (a, b) in if self.how == How::Qwen { words(s) } else { words_case(s, self.how == How::Tekken) } {
             let w = &s.as_bytes()[a..b];
             match self.ids.get(w) {
                 Some(&id) => out.push(id),

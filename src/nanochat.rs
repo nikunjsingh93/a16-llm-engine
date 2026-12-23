@@ -1,0 +1,265 @@
+//! Mistral 5 Nano's chat format, and its side of the server: a16 serve <gguf> peer=<address>:<port of `a16 nano-help`>.
+use crate::chat::{self, W};
+use crate::json::{J, obj, s};
+use crate::nano::{Look, Model, pair::{self, DRAFT, Pair}};
+use crate::run::Stats;
+use crate::serve::{self, About, Ev, Req, Rng, Samp, pick};
+use crate::tok::Tok;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+const VOCAB: usize = crate::nano::VOCAB;
+
+struct Marks {
+    bos: u32, eos: u32, inst: u32, uninst: u32, system: u32, unsystem: u32, tools: u32, untools: u32, set: u32, unset: u32,
+    call: u32, args: u32, id: u32, result: u32, unresult: u32, think: u32, unthink: u32,
+}
+impl Marks {
+    fn new(t: &Tok) -> Marks {
+        let m = |x: &str| t.marker(x);
+        Marks {
+            bos: m("<s>"), eos: m("</s>"), inst: m("[INST]"), uninst: m("[/INST]"), system: m("[SYSTEM_PROMPT]"), unsystem: m("[/SYSTEM_PROMPT]"),
+            tools: m("[AVAILABLE_TOOLS]"), untools: m("[/AVAILABLE_TOOLS]"), set: m("[MODEL_SETTINGS]"), unset: m("[/MODEL_SETTINGS]"),
+            call: m("[TOOL_CALLS]"), args: m("[ARGS]"), id: m("[CALL_ID]"), result: m("[TOOL_RESULTS]"), unresult: m("[/TOOL_RESULTS]"),
+            think: m("[THINK]"), unthink: m("[/THINK]"),
+        }
+    }
+}
+/// The threads for experts: all cores but the one that drives the card, at most six.
+pub fn threads() -> usize { (crate::pool::usual().0 - 1).clamp(1, 6) }
+/// The file of the draft layer: next=, or one beside the model.
+pub fn drafter(path: &str) -> Option<String> {
+    if let Some(n) = crate::arg("next") { return Some(n).filter(|n| n != "off"); }
+    let p = Path::new(path);
+    let f: PathBuf = p.with_file_name(format!("mtp-{}", p.file_name()?.to_str()?));
+    f.exists().then(|| f.to_str().unwrap().to_string())
+}
+/// The prompt, up to where the reply begins.
+fn prompt(t: &Tok, k: &Marks, q: &Req) -> Vec<u32> {
+    let role = |m: &J| match m.get("role").str().unwrap_or("user") { "developer" => "system", "tool" => "tool", "system" => "system", "assistant" => "assistant", _ => "user" };
+    let mut w = W { t, out: vec![k.bos], text: String::new() };
+    // a message's texts; `some`: whether text stands before them in the same turn
+    let say = |w: &mut W, m: &J, some: &mut bool| {
+        let mut sep = if *some { "\n\n" } else { "" };
+        match m.get("content") {
+            J::Arr(a) => for x in a.iter().filter_map(|p| p.get("text").str()).filter(|x| !x.is_empty()) { w.s(sep).s(x); sep = ""; *some = true; },
+            c => if let Some(x) = c.str().filter(|x| !x.is_empty()) { w.s(sep).s(x); *some = true; },
+        }
+    };
+    let (mut told, mut some) = (false, false);
+    let mut calls: Vec<&J> = vec![];
+    let mut results: Vec<&J> = vec![];
+    for (i, m) in q.msgs.iter().enumerate() {
+        let r = role(m);
+        let first = i == 0 || role(&q.msgs[i - 1]) != r;
+        let last = i + 1 == q.msgs.len() || role(&q.msgs[i + 1]) != r;
+        if first || r == "system" { some = false; }
+        match r {
+            "system" => { w.m(k.system); say(&mut w, m, &mut some); w.m(k.unsystem); }
+            "user" => {
+                if !told {
+                    told = true;
+                    if !q.tools.is_empty() {
+                        let v = q.tools.iter().map(|t| {
+                            let f = if *t.get("function") != J::Null { t.get("function") } else { t };
+                            let p = if *f.get("parameters") == J::Null { J::Obj(vec![]) } else { f.get("parameters").clone() };
+                            obj([("type", s("function")), ("function", obj([("name", f.get("name").clone()), ("description", s(f.get("description").str().unwrap_or(""))), ("parameters", p)]))])
+                        });
+                        w.m(k.tools).s(&J::Arr(v.collect()).text(true)).m(k.untools);
+                    }
+                    let e = match &q.effort[..] { "off" | "low" => "low", "xhigh" => "max", _ => "high" };
+                    w.m(k.set).s(&obj([("reasoning_effort", s(e))]).text(true)).m(k.unset);
+                }
+                if first { w.m(k.inst); }
+                say(&mut w, m, &mut some);
+                if last { w.m(k.uninst); }
+            }
+            "assistant" => {
+                let r = m.get("reasoning_content").str().or(m.get("reasoning").str()).unwrap_or("");
+                if !r.is_empty() { w.m(k.think).s(r).m(k.unthink); some = false; }
+                say(&mut w, m, &mut some);
+                if first { calls.clear(); }
+                calls.extend(m.get("tool_calls").arr());
+                if last {
+                    for c in &calls {
+                        let f = c.get("function");
+                        w.m(k.call).s(f.get("name").str().unwrap_or("")).m(k.args);
+                        match f.get("arguments") { J::Str(a) if !a.is_empty() => { w.s(a); } J::Obj(o) if !o.is_empty() => { w.s(&f.get("arguments").text(true)); } _ => { w.s("{}"); } }
+                    }
+                    w.m(k.eos);
+                }
+            }
+            _ => {
+                results.push(m);
+                if last {
+                    // in the order of the calls, then any others
+                    let id = |m: &J, x: &str| m.get(x).str().filter(|x| !x.is_empty()).map(String::from);
+                    let ids: Vec<String> = calls.iter().filter_map(|c| id(c, "id")).collect();
+                    let mut o: Vec<&J> = ids.iter().flat_map(|i| results.iter().copied().filter(|r| id(r, "tool_call_id").as_ref() == Some(i)).collect::<Vec<_>>()).collect();
+                    o.extend(results.iter().copied().filter(|r| id(r, "tool_call_id").is_none_or(|i| !ids.contains(&i))));
+                    for r in o { w.m(k.result); say(&mut w, r, &mut false); w.m(k.unresult); }
+                    results.clear();
+                    calls.clear();
+                }
+            }
+        }
+    }
+    w.flush();
+    w.out
+}
+struct Runner { p: Pair, look: Look, most: usize, st: Stats, draft: bool }
+impl Runner {
+    fn row(&self, r: usize) -> &[f32] { unsafe { std::slice::from_raw_parts(self.p.logits().at(r * VOCAB), VOCAB) } }
+    /// Reads what is new of the prompt; how much was there already. The state before its last token is kept.
+    fn prompt(&mut self, t: &[u32], mut go: impl FnMut(usize) -> bool) -> Option<usize> {
+        let same = self.p.hist.iter().zip(t).take_while(|(a, b)| a == b).count();
+        let n = t.len();
+        let kept = if same == self.p.hist.len() && same < n { same } else if self.p.held > 0 && same >= self.p.held && self.p.held < n { self.p.rewind(); self.p.held } else { self.p.again(); 0 };
+        let mut at = kept;
+        while at + 1 < n {
+            if !go(at) { return None; }
+            let k = (n - 1 - at).min(crate::nano::MOST);
+            self.p.forward(&t[at..at + k], &[]);
+            at += k;
+        }
+        self.p.mark();
+        self.p.forward(&t[n - 1..], &[0]);
+        self.look = Look::new(t);
+        Some(kept)
+    }
+    /// After the token `t`: what follows it, one token or, with right guesses, more.
+    fn write(&mut self, t: u32, sp: &Samp, rng: &mut Rng, out: &mut Vec<u32>) {
+        out.clear();
+        let t0 = Instant::now();
+        let m = self.most.min(self.p.cap - self.p.pos - 1);
+        let g = self.look.guess(m);
+        let mut k = vec![t];
+        k.extend(if !self.draft || g.len() >= 3 { g } else { self.p.draft(t, m) });
+        let t1 = Instant::now();
+        self.p.forward(&k, &(0..k.len()).collect::<Vec<_>>());
+        let t2 = Instant::now();
+        let mut a = 0;
+        loop {
+            let x = pick(self.row(a), sp, rng);
+            out.push(x);
+            self.look.push(x);
+            a += 1;
+            if a == k.len() || k[a] != x { break; }
+        }
+        self.look.told(k.len() - 1, a - 1);
+        self.p.keep(k.len(), a);
+        self.st.passes += 1;
+        self.st.drafted += k.len() - 1;
+        self.st.accepted += a - 1;
+        for (i, d) in [t1 - t0, t2 - t1, t2.elapsed()].into_iter().enumerate() { self.st.t[i] += d.as_secs_f64(); }
+    }
+}
+pub fn serve(path: &str, ctx: usize, port: u16) {
+    let Some(to) = crate::arg("peer") else {
+        eprintln!("this model takes two computers: start `a16 nano-help <gguf> at=<its address>:<port>` on the other, then give peer=<address>:<port> here");
+        std::process::exit(1)
+    };
+    let num = |k: &str, d: usize| crate::arg(k).and_then(|s| s.parse().ok()).unwrap_or(d);
+    let f = path.to_string();
+    let tk = std::thread::spawn(move || Tok::new(&crate::gguf::Gguf::open(Path::new(&f))));
+    let line = pair::reach(&to);
+    let next = drafter(path);
+    let md: &'static Model = Box::leak(Box::new(Model::load(Path::new(path), num("ram", 0) * 1_000_000_000, 0, true, next.as_deref().map(Path::new))));
+    let tk = tk.join().unwrap();
+    let k = Marks::new(&tk);
+    let _ = serve::ABOUT.set(About { name: "mistral-5-nano", title: "Mistral 5 Nano", efforts: &["low", "high", "xhigh"], top_k: 0.0, fit: crate::vision::fit });
+    let rx = serve::listen(ctx, port, 0);
+    let p = Pair::call(md, path, line, ctx, num("pt", threads()));
+    let mut r = Runner { p, look: Look::new(&[]), most: num("draft", 3).min(DRAFT - 1), st: Stats::default(), draft: next.is_some() };
+    println!("ready: http://127.0.0.1:{port} (chat page; API under /v1), context {ctx}, drafts {}", if r.draft { "on" } else { "off (no mtp- file beside the model)" });
+    while let Ok(q) = rx.recv() {
+        reply(&mut r, &tk, &k, q);
+        r.p.save();
+    }
+}
+#[derive(PartialEq)]
+enum At { Text, Think, Name(String), Id(String), Args(bool) }
+fn reply(r: &mut Runner, tk: &Tok, k: &Marks, q: Req) {
+    let t = Instant::now();
+    let mut p = chat::again(tk, &r.p.hist, prompt(tk, k, &q));
+    if q.effort == "off" && q.tools.is_empty() { p.extend([k.think, k.unthink]); }
+    let (n, cap) = (p.len(), r.p.cap);
+    if n + 8 > cap {
+        let _ = q.out.send(Ev::Fail(format!("the prompt has {n} tokens; the context holds {cap}")));
+        return;
+    }
+    let mut had = None;
+    let go = |at| q.out.send(Ev::Read(n, *had.get_or_insert(at), at, t.elapsed().as_secs_f64())).is_ok();
+    let Some(kept) = r.prompt(&p, go) else { return };
+    let tr = t.elapsed().as_secs_f64();
+    let _ = q.out.send(Ev::Read(n, kept, n, tr));
+    let t = Instant::now();
+    r.st = Stats::default();
+    let mut rng = Rng(q.seed);
+    let mut next = vec![pick(r.row(0), &q.sp, &mut rng)];
+    r.look.push(next[0]);
+    let (mut wrote, mut why, mut called, mut at) = (0, "stop", false, At::Text);
+    // bytes of a character not whole yet; text that may be the start of a stop string
+    let (mut part, mut held): (Vec<u8>, String) = (vec![], String::new());
+    let longest = q.stop.iter().map(|s| s.len()).max().unwrap_or(0);
+    let mut v = vec![];
+    'all: loop {
+        for &id in &next {
+            wrote += 1;
+            let mut ok = true;
+            if id == k.eos || id == k.call || id == k.think || id == k.unthink {
+                part.clear();
+                if at == At::Args(false) { ok = q.out.send(Ev::Args("{}".into())).is_ok(); }
+                at = if id == k.call && !q.tools.is_empty() { At::Name(String::new()) } else if id == k.think { At::Think } else { At::Text };
+                if id == k.eos { break 'all; }
+                if let (At::Name(_), false) = (&at, held.is_empty()) { let _ = q.out.send(Ev::Text(std::mem::take(&mut held))); }
+            } else if id == k.id {
+                if let At::Name(n) = &at { at = At::Id(n.clone()); }
+            } else if id == k.args {
+                if let At::Name(n) | At::Id(n) = &at {
+                    ok = q.out.send(Ev::Call(n.trim().to_string())).is_ok();
+                    called = true;
+                    at = At::Args(false);
+                }
+            } else if tk.is_marker(id) {
+                // (no text)
+            } else {
+                part.extend_from_slice(tk.bytes(id));
+                // whole characters only
+                let whole = match std::str::from_utf8(&part) { Err(e) if e.error_len().is_none() => e.valid_up_to(), _ => part.len() };
+                let x = String::from_utf8_lossy(&part[..whole]).into_owned();
+                part.drain(..whole);
+                // (an empty event asks whether anyone is still listening)
+                ok = match &mut at {
+                    At::Think => q.out.send(Ev::Think(x)).is_ok(),
+                    At::Name(n) => { *n += &x; q.out.send(Ev::Text(String::new())).is_ok() }
+                    At::Id(_) => true,
+                    At::Args(some) => { *some |= !x.is_empty(); q.out.send(Ev::Args(x)).is_ok() }
+                    At::Text if longest == 0 => q.out.send(Ev::Text(x)).is_ok(),
+                    At::Text => {
+                        held += &x;
+                        if let Some(i) = q.stop.iter().filter_map(|s| held.find(s.as_str())).min() { held.truncate(i); break 'all; }
+                        let mut n = held.len().saturating_sub(longest - 1);
+                        while !held.is_char_boundary(n) { n -= 1; }
+                        q.out.send(Ev::Text(held.drain(..n).collect())).is_ok()
+                    }
+                };
+            }
+            if !ok { return; }
+            if wrote >= q.max { why = "length"; break 'all; }
+        }
+        if r.p.pos + 2 >= cap { why = "length"; break; }
+        r.write(*next.last().unwrap(), &q.sp, &mut rng, &mut v);
+        std::mem::swap(&mut next, &mut v);
+    }
+    if !held.is_empty() { let _ = q.out.send(Ev::Text(held)); }
+    let tw = t.elapsed().as_secs_f64();
+    if called && why == "stop" { why = "tool_calls"; }
+    let st = r.st;
+    let ms = |i: usize| st.t[i] * 1e3 / st.passes.max(1) as f64;
+    println!(
+        "read {n} tokens ({kept} kept) in {tr:.2} s = {:.0} tok/s; wrote {wrote} in {tw:.2} s = {:.1} tok/s; {} of {} drafts right in {} passes; ms a pass: draft {:.1}, pass {:.1}, pick {:.1}",
+        (n - kept) as f64 / tr, wrote as f64 / tw, st.accepted, st.drafted, st.passes, ms(0), ms(1), ms(2)
+    );
+    let _ = q.out.send(Ev::Done { why, read: n, kept, wrote, tr, tw, st });
+}

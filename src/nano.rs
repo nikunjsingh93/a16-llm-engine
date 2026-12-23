@@ -7,6 +7,8 @@
 //! first layers' other weights lie there (gpu/nano.rs), all of them on 4 GB but attention's and the last product's.
 #[path = "gpu/nano.rs"]
 mod card;
+#[path = "gpu/pair.rs"]
+pub mod pair;
 use crate::attn::{HD, pack_q, scores, softmax, values};
 use crate::b32::{self, B32, Xs, product};
 use crate::delta;
@@ -28,6 +30,8 @@ pub const FF: usize = 12288;
 pub const VOCAB: usize = 262144;
 /// residual streams
 const S: usize = 3;
+/// the layers and the one that guesses the next token
+const XL: usize = L + 1;
 /// experts, those a token uses, their width, the space they work in
 pub const NE: usize = 512;
 pub const K: usize = 10;
@@ -59,14 +63,36 @@ pub struct Model {
     pub on_card: usize,
     card: Option<card::Card>,
     l: Vec<Layer>,
-    head: Read, out: B32, embd: B32, scale: f32, pub far: Mutex<Far>, tab: Arc<Vec<AtomicPtr<u8>>>, skew: Vec<[usize; 2]>, _g: Gguf,
+    head: Read, out: B32, embd: B32, scale: f32, pub far: Mutex<Far>, tab: Arc<Vec<AtomicPtr<u8>>>, skew: Vec<[usize; 2]>, next: Option<Next>, _g: Gguf,
 }
 
 pub fn is(g: &Gguf) -> bool { matches!(g.kv.get("general.architecture"), Some(V::S(s)) if s == b"nemochonk") }
 
+/// The layer that guesses the token after the next (llama.cpp's MTP), from the next token and what the model made of the last.
+pub struct Next { g: Gguf, l: Layer }
+impl Next {
+    fn open(p: &Path) -> Next {
+        let g = Gguf::open(p);
+        assert!(is(&g) && g.int("nemochonk.block_count") == Some(XL as i64) && g.t.contains_key("blk.40.nextn.eh_proj.weight"), "{}: not Mistral 5 Nano's draft layer", p.display());
+        let n = |s: &str| format!("blk.{L}.{s}.weight");
+        // (an ordinary layer: the first stream is all there is)
+        let read = |s: &str| Read { w: [1.0, 0.0, 0.0], norm: g.f32s(&n(s)) };
+        let write = || Write { mix: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], w: [1.0, 0.0, 0.0] };
+        let w = |s: &str| { let t = g.tensor(&n(s)); assert!(t.ty == b32::Q8); B32 { p: std::ptr::null(), ty: t.ty, rows: t.rows, cols: t.cols } };
+        let bias = |s: &str| g.f32s(&format!("blk.{L}.{s}.bias"));
+        let two = |s: &str| [g.f32s(&n(s)), bias(s)];
+        let tok = Tok::A(Att { qkv: ["attn_q", "attn_k", "attn_v"].map(w), out: w("attn_output"), ik: w("indexer.attn_k"), iq: w("indexer.attn_q_b"), kn: two("indexer.k_norm"), qn: two("indexer.q_norm"), proj: g.f32s(&n("indexer.proj")) });
+        let moe = Some(Moe { read: read("ffn_pre_exp_norm"), router: g.f32s(&n("ffn_gate_inp")), bias: bias("exp_probs_b"), down: w("ffn_latent_down"), up: w("ffn_latent_up"), norm: g.f32s(&n("ffn_routed_norm")) });
+        let ffn = Some(Ffn { read: read("ffn_norm"), write: write(), up: w("ffn_up_shexp"), down: w("ffn_down_shexp"), moe });
+        let l = Layer { read: read("attn_norm"), write: write(), tok, ffn };
+        Next { g, l }
+    }
+}
 impl Model {
     /// `ram`: bytes for the routed experts (0: what is free, less 3 GB). `most`: the layers the card may have.
-    pub fn load(path: &Path, ram: usize, most: usize) -> Model {
+    /// `pair`: two computers share it (gpu/pair.rs), so nothing but the experts is read here. `next`: the file of the layer
+    /// that guesses the next token (only they use it).
+    pub fn load(path: &Path, ram: usize, most: usize, pair: bool, next: Option<&Path>) -> Model {
         let g = Gguf::open(path);
         assert!(is(&g), "not a Mistral 5 Nano");
         let int = |k: &str, v: usize| assert!(g.int(&format!("nemochonk.{k}")) == Some(v as i64), "this engine runs Mistral 5 Nano only ({k})");
@@ -78,7 +104,7 @@ impl Model {
         // (copied: these are read for every token, and the file's pages could be dropped at any time)
         let cu = if most > 0 && !b32::exact() { card::open() } else { None };
         let on_card = cu.map_or(0, |cu| card::fit(cu, &g).min(most));
-        let here = Cell::new(true);
+        let here = Cell::new(!pair);
         let dense = |n: String| {
             let t = g.tensor(&n);
             assert!(t.ty == b32::Q8 || t.ty == b32::MXFP4, "{n}: type {}", t.ty);
@@ -96,7 +122,7 @@ impl Model {
             let write = |s: &str| Write { mix: g.f32s(&n(&format!("hc_{s}_mix"))).try_into().unwrap(), w: arr(n(&format!("hc_{s}_write"))) };
             let qkv = || ["q", "k", "v"].map(|s| dense(n(&format!("attn_{s}"))));
             let bias = |s: &str| g.f32s(&format!("blk.{l}.{s}.bias"));
-            here.set(l >= on_card || !has(&n("ssm_conv1d")));
+            here.set(!pair && (l >= on_card || !has(&n("ssm_conv1d"))));
             let tok = if has(&n("ssm_conv1d")) {
                 let w = g.f32s(&n("ssm_conv1d"));
                 let conv = (0..4 * C).map(|i| w[i % C * 4 + i / C]).collect();
@@ -105,7 +131,7 @@ impl Model {
                 let two = |s: &str| [g.f32s(&n(s)), bias(s)];
                 Tok::A(Att { qkv: qkv(), out: dense(n("attn_output")), ik: dense(n("indexer.attn_k")), iq: dense(n("indexer.attn_q_b")), kn: two("indexer.k_norm"), qn: two("indexer.q_norm"), proj: g.f32s(&n("indexer.proj")) })
             };
-            here.set(l >= on_card);
+            here.set(!pair && l >= on_card);
             let ffn = has(&n("ffn_norm")).then(|| {
                 let moe = has(&n("ffn_gate_inp")).then(|| Moe { read: read("hc_moe_read", "ffn_pre_exp_norm"), router: g.f32s(&n("ffn_gate_inp")), bias: bias("exp_probs_b"), down: dense(n("ffn_latent_down")), up: dense(n("ffn_latent_up")), norm: g.f32s(&n("ffn_routed_norm")) });
                 let e = if moe.is_some() { "_shexp" } else { "" };
@@ -113,7 +139,7 @@ impl Model {
             });
             Layer { read: read("hc_attn_read", "attn_norm"), write: write("attn"), tok, ffn }
         }).collect::<Vec<_>>();
-        here.set(true);
+        here.set(!pair);
         let head = Read { w: arr("hc_head_read.weight".into()), norm: g.f32s("output_norm.weight") };
         let out = dense("output.weight".into());
         // (a row a token: it stays in the file)
@@ -123,8 +149,10 @@ impl Model {
         let card = cu.filter(|_| on_card > 0).map(|cu| card::Card::new(cu, &g, &l[..on_card], &head));
         let scale = match g.kv.get("nemochonk.expert_weights_scale") { Some(V::F(x)) => *x as f32, _ => panic!("gguf: no expert_weights_scale") };
         // the experts: up and down lie in the file as one piece an expert each
-        let mut at = vec![[0usize; 2]; L];
+        let mut at = vec![[0usize; 2]; XL];
+        let next = next.map(|p| (p, Next::open(p)));
         for (l, at) in at.iter_mut().enumerate() {
+            let g = if l < L { &g } else { match &next { Some(n) => &n.1.g, None => break } };
             for (i, (s, c, r)) in [("up", LAT, EF), ("down", EF, LAT)].into_iter().enumerate() {
                 if let Some(t) = g.t.get(&format!("blk.{l}.ffn_{s}_exps.weight")) {
                     assert!(t.ty == b32::MXFP4 && t.cols == c && t.rows == r && t.n3 == NE && t.part == 0);
@@ -133,11 +161,11 @@ impl Model {
             }
         }
         let free = crate::sys::spare();
-        let ram = if ram > 0 { ram } else { free.saturating_sub(3 << 30) };
+        let ram = if ram > 0 { ram } else { free.saturating_sub(if pair { 5 << 29 } else { 3 << 30 }) };
         let skew = at.iter().map(|a| a.map(|o| o % PAGE)).collect();
-        let far = Far::new(path, at, ram);
+        let far = Far::new(&[path].into_iter().chain(next.as_ref().map(|n| n.0)).collect::<Vec<_>>(), at, ram);
         let tab = far.s.tab.clone();
-        Model { on_card, card, l, head, out, embd, scale, far: Mutex::new(far), tab, skew, _g: g }
+        Model { on_card, card, l, head, out, embd, scale, far: Mutex::new(far), tab, skew, next: next.map(|n| n.1), _g: g }
     }
     /// The two matrices of an expert, once it is in memory.
     fn expert(&self, l: usize, e: usize) -> [B32; 2] {
@@ -156,31 +184,31 @@ const PAGE: usize = 4096;
 /// an expert's bytes in one of its matrices, and the pages it is read as
 const HALF: usize = EF * LAT / 32 * 17;
 const PIECE: usize = (HALF + PAGE).next_multiple_of(PAGE);
-struct Ask { x: usize, to: usize }
-struct Shared { q: Mutex<VecDeque<Ask>>, c: Condvar, f: std::fs::File, at: Vec<[usize; 2]>, tab: Arc<Vec<AtomicPtr<u8>>>, read: AtomicU64 }
+/// `own`: whose expert each slot is for; held while it is read
+struct Shared { q: Mutex<VecDeque<usize>>, c: Condvar, f: Vec<std::fs::File>, at: Vec<[usize; 2]>, tab: Arc<Vec<AtomicPtr<u8>>>, read: AtomicU64, mem: usize, own: Vec<Mutex<usize>> }
 /// The routed experts that are in memory. The others are read from the file when a token needs them.
 pub struct Far {
     s: Arc<Shared>,
-    /// each slot's memory and whose it is
-    slots: Vec<(usize, usize)>,
+    /// whose each slot is
+    slots: Vec<usize>,
     has: Vec<bool>,
     /// how much each was used, older uses counting less; what a use counts now; the last turn each was wanted in
     score: Vec<f64>, unit: f64, stamp: Vec<u32>, turn: u32,
     pub asked: u64, pub missed: u64,
 }
 impl Far {
-    fn new(path: &Path, at: Vec<[usize; 2]>, room: usize) -> Far {
+    fn new(paths: &[&Path], at: Vec<[usize; 2]>, room: usize) -> Far {
         const O_DIRECT: i32 = 0x4000;
-        let f = std::fs::File::options().read(true).custom_flags(O_DIRECT).open(path).unwrap();
+        let f = paths.iter().map(|p| std::fs::File::options().read(true).custom_flags(O_DIRECT).open(p).unwrap()).collect();
         let all = at.iter().filter(|a| a[0] > 0).count() * NE;
         let n = (room / (2 * PIECE)).min(all);
         assert!(n >= NE + 64, "too little memory for the experts: {:.1} GB", room as f64 / 1e9);
         let p = crate::sys::alloc::<u8>(n * 2 * PIECE) as usize;
-        let tab: Arc<Vec<AtomicPtr<u8>>> = Arc::new((0..L * NE).map(|_| Default::default()).collect());
-        let s = Arc::new(Shared { q: Default::default(), c: Condvar::new(), f, at, tab, read: AtomicU64::new(0) });
+        let tab: Arc<Vec<AtomicPtr<u8>>> = Arc::new((0..XL * NE).map(|_| Default::default()).collect());
+        let s = Arc::new(Shared { q: Default::default(), c: Condvar::new(), f, at, tab, read: AtomicU64::new(0), mem: p, own: (0..n).map(|_| Mutex::new(usize::MAX)).collect() });
         for _ in 0..6 { let s = s.clone(); std::thread::spawn(move || { crate::sys::aside(); s.serve() }); }
         println!("experts: room for {n} of {all} ({:.1} GB)", (n * 2 * PIECE) as f64 / 1e9);
-        Far { s, slots: (0..n).map(|i| (p + i * 2 * PIECE, usize::MAX)).collect(), has: vec![false; L * NE], score: vec![0.0; L * NE], unit: 1.0, stamp: vec![0; L * NE], turn: 0, asked: 0, missed: 0 }
+        Far { s, slots: vec![usize::MAX; n], has: vec![false; XL * NE], score: vec![0.0; XL * NE], unit: 1.0, stamp: vec![0; XL * NE], turn: 0, asked: 0, missed: 0 }
     }
     /// bytes read from the file so far
     pub fn read(&self) -> u64 { self.s.read.load(Relaxed) }
@@ -200,19 +228,16 @@ impl Far {
         // Long passes want most experts of every layer in turn: there the layer whose next turn is furthest away makes room.
         let far = |x: usize| if n >= 32 { (x / NE + L - 1 - l) % L } else { 0 };
         let mut s: Vec<(usize, f64, usize)> = self.slots.iter().enumerate()
-            .filter(|(_, s)| s.1 == usize::MAX || self.stamp[s.1] != self.turn && !self.s.tab[s.1].load(Acquire).is_null())
-            .map(|(i, s)| if s.1 == usize::MAX { (usize::MAX, 0.0, i) } else { (far(s.1), self.score[s.1], i) }).collect();
+            .filter(|(_, s)| **s == usize::MAX || self.stamp[**s] != self.turn && !self.s.tab[**s].load(Acquire).is_null())
+            .map(|(i, &s)| if s == usize::MAX { (usize::MAX, 0.0, i) } else { (far(s), self.score[s], i) }).collect();
         assert!(s.len() >= miss.len(), "no room for a layer's experts");
         if s.len() > miss.len() { s.select_nth_unstable_by(miss.len() - 1, |a, b| b.0.cmp(&a.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2))); }
-        let mut q = self.s.q.lock().unwrap();
         for (x, (_, _, i)) in miss.into_iter().zip(s) {
             let s = &mut self.slots[i];
-            if s.1 != usize::MAX { self.has[s.1] = false; self.s.tab[s.1].store(std::ptr::null_mut(), Release); }
-            (s.1, self.has[x]) = (x, true);
-            q.push_back(Ask { x, to: s.0 });
+            if *s != usize::MAX { self.has[*s] = false; }
+            (*s, self.has[x]) = (x, true);
+            self.s.place(i, x, true);
         }
-        drop(q);
-        self.s.c.notify_all();
     }
     /// A pass has gone by: a use counts half after 100 of them.
     fn age(&mut self) {
@@ -221,28 +246,56 @@ impl Far {
     }
 }
 impl Shared {
-    fn serve(&self) {
+    /// Gives a slot to expert x, which is read next, or after all others.
+    fn place(&self, slot: usize, x: usize, next: bool) {
+        let mut o = self.own[slot].lock().unwrap();
+        if *o != usize::MAX { self.tab[*o].store(std::ptr::null_mut(), Release); }
+        *o = x;
+        drop(o);
+        let mut q = self.q.lock().unwrap();
+        if next { q.push_front(slot) } else { q.push_back(slot) }
+        drop(q);
+        self.c.notify_one();
+    }
+    fn serve(self: Arc<Self>) {
+        let (two, rx) = std::sync::mpsc::channel::<(usize, usize, usize)>();
+        let (tx, done) = std::sync::mpsc::channel();
+        let s = self.clone();
+        std::thread::spawn(move || for (f, o, to) in rx { s.piece(f, o, to); tx.send(()).unwrap(); });
         loop {
             let mut q = self.q.lock().unwrap();
-            let a = loop { match q.pop_front() { Some(a) => break a, None => q = self.c.wait(q).unwrap() } };
+            let slot = loop { match q.pop_front() { Some(a) => break a, None => q = self.c.wait(q).unwrap() } };
             drop(q);
-            for i in 0..2 {
-                let o = (self.at[a.x / NE][i] + a.x % NE * HALF) / PAGE * PAGE;
-                let b = unsafe { std::slice::from_raw_parts_mut((a.to + i * PIECE) as *mut u8, PIECE) };
-                let mut n = 0;
-                // (the last piece may end with the file)
-                while n < PIECE {
-                    match self.f.read_at(&mut b[n..], (o + n) as u64) {
-                        Ok(0) => break,
-                        Ok(k) => n += k,
-                        Err(e) => { eprintln!("can't read the experts: {e}"); std::process::abort() }
-                    }
-                }
-                assert!(n >= HALF);
-                self.read.fetch_add(n as u64, Relaxed);
-            }
-            self.tab[a.x].store(a.to as *mut u8, Release);
+            let own = self.own[slot].lock().unwrap();
+            let x = *own;
+            // (asked for twice, as it changed hands before its turn came)
+            if !self.tab[x].load(Acquire).is_null() { continue; }
+            let to = self.mem + slot * 2 * PIECE;
+            // (both halves at once)
+            let [a, b] = self.at[x / NE].map(|a| a + x % NE * HALF);
+            // (the layer that guesses has a file of its own)
+            let f = (x / NE == L) as usize;
+            two.send((f, b, to + PIECE)).unwrap();
+            self.piece(f, a, to);
+            done.recv().unwrap();
+            self.tab[x].store(to as *mut u8, Release);
         }
+    }
+    /// The pages of file f around byte `o`, to memory at `to`.
+    fn piece(&self, f: usize, o: usize, to: usize) {
+        let o = o / PAGE * PAGE;
+        let b = unsafe { std::slice::from_raw_parts_mut(to as *mut u8, PIECE) };
+        let mut n = 0;
+        // (the last piece may end with the file)
+        while n < PIECE {
+            match self.f[f].read_at(&mut b[n..], (o + n) as u64) {
+                Ok(0) => break,
+                Ok(k) => n += k,
+                Err(e) => { eprintln!("can't read the experts: {e}"); std::process::abort() }
+            }
+        }
+        assert!(n >= HALF);
+        self.read.fetch_add(n as u64, Relaxed);
     }
 }
 
@@ -270,7 +323,7 @@ pub struct Buf {
     /// the positions attention picks for each token
     pick: Vec<P<u32>>, tmp: Vec<P<f32>>,
     /// the router's products and the space the experts work in; each token's experts and their weights
-    lg: P<f32>, la: P<f32>, ex: P<u32>, wt: P<f32>, jobs: Mutex<Vec<(usize, usize, usize)>>, jp: AtomicPtr<Vec<(usize, usize, usize)>>,
+    lg: P<f32>, la: P<f32>, ex: P<u32>, wt: P<f32>, acc: P<i64>, work: Mutex<Work>, wp: AtomicPtr<Work>,
     pub logits: P<f32>,
     pub prof: [AtomicU64; PROF.len()],
 }
@@ -281,7 +334,7 @@ impl Buf {
             x: P::new(S * m * D), a: P::new(m * D), b: P::new(m * D), y: P::new(m * (C + 2 * H * 64 + 128)), z: P::new(m * C), u: P::new(m * D), xs: Xs::new(m, D), xw: Xs::new(m, FF),
             lat: P::new(m * K * LAT), mid: P::new(m * FF.max(K * EF)), xl: Xs::new(m, LAT), xm: Xs::new(m * K, EF),
             pick: (0..m).map(|_| P::new(TOP)).collect(), tmp: (0..nt).map(|_| P::new((TOP * 8 + 64 * HD).max(cap + 64) + delta::KB + 4096 + 2048)).collect(),
-            lg: P::new(m * NE), la: P::new(m * LAT), ex: P::new(m * K), wt: P::new(m * K), jobs: Default::default(), jp: Default::default(), logits: P::new(m * VOCAB), prof: Default::default(),
+            lg: P::new(m * NE), la: P::new(m * LAT), ex: P::new(m * K), wt: P::new(m * K), acc: P::new(m * LAT), work: Default::default(), wp: Default::default(), logits: P::new(m * VOCAB), prof: Default::default(),
         };
         if let Some(c) = &md.card { c.pin(&[(b.a, m * D), (b.lg, m * NE), (b.la, m * LAT)]); }
         b
@@ -382,37 +435,46 @@ fn attend(th: &Th, r: &Att, sr: &State, al: usize, b: &Buf, n: usize) {
     th.each(n, |t| unsafe { b.xw.put(t, b.z.at((MOST * IX).next_multiple_of(D) + t * NH * HD), NH * HD) });
     product(th, &r.out, &b.xw, n, b.u, D);
 }
-/// The routed experts of layer li, from the router's products in b.lg and the inputs in b.la to b.xl (summed and normed).
-fn routed(th: &Th, md: &Model, li: usize, m: &Moe, b: &Buf, n: usize, lap: &dyn Fn(usize)) {
-    let (picked, weigh) = (b.ex, b.wt);
-    th.each(n, |t| unsafe {
-        let p: Vec<f32> = (0..NE).map(|e| sigmoid(*b.lg.at(t * NE + e))).collect();
-        let mut id: Vec<u32> = (0..NE as u32).collect();
-        let s = |e: u32| p[e as usize] + m.bias[e as usize];
-        id.select_nth_unstable_by(K - 1, |&a, &b| s(b).total_cmp(&s(a)).then(a.cmp(&b)));
-        id.truncate(K);
-        id.sort_unstable();
-        let all = id.iter().map(|&e| p[e as usize]).sum::<f32>().max(6.103_515_6e-5);
-        for i in 0..K { *picked.at(t * K + i) = id[i]; *weigh.at(t * K + i) = p[id[i] as usize] / all * md.scale; }
-        b.xl.put(t, b.la.at(t * LAT), LAT);
-    });
-    // (expert, token, its place among the token's), by expert; then at most four tokens a piece
-    th.one(|| unsafe {
-        let mut v: Vec<(usize, usize, usize)> = (0..n * K).map(|i| (*picked.at(i) as usize, i / K, i % K)).collect();
-        v.sort_unstable();
-        let w: Vec<(usize, usize)> = v.chunk_by(|a, b| a.0 == b.0).map(|c| (c[0].0, c.len())).collect();
-        md.far.lock().unwrap().want(li, n, &w);
-        let mut j = b.jobs.lock().unwrap();
-        *j = v;
-        b.jp.store(&mut *j, Release);
-    });
-    let v = unsafe { &*b.jp.load(Acquire) };
+/// The experts token t takes, by the router's products in b.lg: into b.ex and b.wt.
+fn choose(md: &Model, m: &Moe, b: &Buf, t: usize) { unsafe {
+    let p: [f32; NE] = std::array::from_fn(|e| sigmoid(*b.lg.at(t * NE + e)));
+    let mut id: [u32; NE] = std::array::from_fn(|e| e as u32);
+    let s = |e: u32| p[e as usize] + m.bias[e as usize];
+    id.select_nth_unstable_by(K - 1, |&a, &b| s(b).total_cmp(&s(a)).then(a.cmp(&b)));
+    id[..K].sort_unstable();
+    let all = id[..K].iter().map(|&e| p[e as usize]).sum::<f32>().max(6.103_515_6e-5);
+    for i in 0..K { *b.ex.at(t * K + i) = id[i]; *b.wt.at(t * K + i) = p[id[i] as usize] / all * md.scale; }
+} }
+/// Experts to run: (expert, token, its place among the token's) by expert, and the same by token (off: where each token's begin).
+#[derive(Default)]
+pub struct Work { li: usize, n: usize, v: Vec<(usize, usize, usize)>, by: Vec<(usize, usize)>, off: Vec<usize> }
+impl Work {
+    fn set(&mut self, li: usize, n: usize, take: impl Fn(usize) -> bool, b: &Buf) {
+        (self.li, self.n) = (li, n);
+        self.v.clear();
+        self.by.clear();
+        self.off.clear();
+        for t in 0..n {
+            self.off.push(self.by.len());
+            for p in 0..K { let e = unsafe { *b.ex.at(t * K + p) } as usize; if take(e) { self.v.push((e, t, p)); self.by.push((t, p)); } }
+        }
+        self.off.push(self.by.len());
+        self.v.sort_unstable();
+    }
+}
+/// These experts' outputs times their weights, from the inputs in b.xl, added up in acc for each token. The sums are whole
+/// numbers of 2^-32, so it makes no difference which experts are added where, or in what order.
+fn experts(th: &Th, md: &Model, w: &Work, b: &Buf, acc: P<i64>, lap: &dyn Fn(usize)) {
+    let (li, n) = (w.li, w.n);
+    // at most four tokens a piece
     let mut g: Vec<&[(usize, usize, usize)]> = vec![];
-    for c in v.chunk_by(|a, b| a.0 == b.0) { g.extend(c.chunks(4)); }
+    for c in w.v.chunk_by(|a, b| a.0 == b.0) { g.extend(c.chunks(4)); }
     lap(4);
     if th.id == 0 { g.iter().for_each(|c| { md.expert(li, c[0].0); }); }
     th.barrier();
     lap(5);
+    // (pieces of a product)
+    const Q: usize = 8;
     let run = |i: usize, parts: usize, which: usize, xs: &dyn Fn(usize, usize) -> b32::X, o: &dyn Fn(usize, usize) -> *mut f32| unsafe {
         let c = g[i / parts];
         let w = md.expert(li, c[0].0)[which];
@@ -422,16 +484,75 @@ fn routed(th: &Th, md: &Model, li: usize, m: &Moe, b: &Buf, n: usize, lap: &dyn 
         b32::mul(&w, i % parts * k, (i % parts + 1) * k, &x[..c.len()], &y[..c.len()]);
         for y in &y[..c.len()] { if which == 0 { act(y.add(i % parts * k), k); } }
     };
-    th.each(g.len() * 4, |i| run(i, 4, 0, &|t, _| b.xl.at(t), &|t, p| b.mid.at((t * K + p) * EF)));
-    th.each(n * K, |i| unsafe { b.xm.put(i, b.mid.at(i * EF), EF) });
-    th.each(g.len() * 4, |i| run(i, 4, 1, &|t, p| b.xm.at(t * K + p), &|t, p| b.lat.at((t * K + p) * LAT)));
+    th.each(g.len() * Q, |i| run(i, Q, 0, &|t, _| b.xl.at(t), &|t, p| b.mid.at((t * K + p) * EF)));
+    th.each(w.by.len(), |i| unsafe { let i = w.by[i].0 * K + w.by[i].1; b.xm.put(i, b.mid.at(i * EF), EF) });
+    th.each(g.len() * Q, |i| run(i, Q, 1, &|t, p| b.xm.at(t * K + p), &|t, p| b.lat.at((t * K + p) * LAT)));
     th.each(n, |t| unsafe {
-        let o = b.z.sl(t * LAT, LAT);
-        o.fill(0.0);
-        for p in 0..K { axpy(o.as_mut_ptr(), *weigh.at(t * K + p), b.lat.at((t * K + p) * LAT), LAT); }
-        norm(o.as_ptr(), &m.norm, o.as_mut_ptr());
-        b.xl.put(t, o.as_ptr(), LAT);
+        acc.sl(t * LAT, LAT).fill(0);
+        for &(t, p) in &w.by[w.off[t]..w.off[t + 1]] { add(acc.at(t * LAT), b.lat.at((t * K + p) * LAT), *b.wt.at(t * K + p), LAT); }
     });
+}
+/// s += x w, in whole numbers of 2^-32, cut off
+unsafe fn add(s: *mut i64, x: *const f32, w: f32, n: usize) { unsafe {
+    // (a number below 2^51 lies in this one's last bits)
+    let (m, k, w) = (_mm256_set1_pd(6755399441055744.0), _mm256_set1_pd(4294967296.0), _mm_set1_ps(w));
+    for i in (0..n).step_by(4) {
+        let v = _mm256_mul_pd(_mm256_cvtps_pd(_mm_mul_ps(_mm_loadu_ps(x.add(i)), w)), k);
+        let v = _mm256_add_pd(_mm256_round_pd::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(v), m);
+        let v = _mm256_sub_epi64(_mm256_castpd_si256(v), _mm256_castpd_si256(m));
+        let p = s.add(i) as *mut __m256i;
+        _mm256_storeu_si256(p, _mm256_add_epi64(_mm256_loadu_si256(p), v));
+    }
+} }
+/// The sums of a token's experts, normed: the input of the last product, into place t of o.
+fn finish(m: &Moe, acc: &[i64], o: &Xs, t: usize) {
+    let mut f: [f32; LAT] = std::array::from_fn(|c| (acc[c] as f64 * (1.0 / 4294967296.0)) as f32);
+    unsafe { norm(f.as_ptr(), &m.norm, f.as_mut_ptr()); o.put(t, f.as_ptr(), LAT); }
+}
+/// Guesses what comes next: what followed the last few tokens where they stood before.
+pub struct Look { t: Vec<u32>, at: std::collections::HashMap<[u32; 3], [usize; 2]>, luck: f32 }
+impl Look {
+    pub fn new(t: &[u32]) -> Look { let mut l = Look { t: vec![], at: Default::default(), luck: 0.5 }; t.iter().for_each(|&x| l.push(x)); l }
+    pub fn push(&mut self, x: u32) {
+        self.t.push(x);
+        let n = self.t.len();
+        // (the last two places where these three ended)
+        if n >= 3 { let e = self.at.entry([self.t[n - 3], self.t[n - 2], x]).or_insert([0; 2]); *e = [n, e[0]]; }
+    }
+    /// At most `most` tokens: more, the longer the piece that was there before and the better the last guesses were.
+    pub fn guess(&self, most: usize) -> Vec<u32> {
+        let n = self.t.len();
+        if n < 3 || most == 0 { return vec![]; }
+        let Some(&[_, p]) = self.at.get(&self.t[n - 3..]) else { return vec![] };
+        if p == 0 { return vec![]; }
+        let same = (0..p.min(24)).take_while(|&i| self.t[p - 1 - i] == self.t[n - 1 - i]).count();
+        let k = if same >= 8 { most } else if self.luck < 0.2 && same < 5 { 0 } else { (same as f32 * self.luck * 1.5) as usize };
+        self.t[p..(p + k.min(most)).min(n)].to_vec()
+    }
+    /// Of the last `n` guesses `a` were right.
+    pub fn told(&mut self, n: usize, a: usize) { if n > 0 { self.luck = self.luck * 0.8 + 0.2 * a as f32 / n as f32; } }
+}
+/// routes=<file>: the experts each token takes, as u16: tokens, layer, then 10 a token
+static ROUTES: std::sync::OnceLock<Mutex<std::fs::File>> = std::sync::OnceLock::new();
+fn note(li: usize, n: usize, b: &Buf) {
+    use std::io::Write;
+    let Some(f) = ROUTES.get() else { return };
+    let v: Vec<u8> = [n as u16, li as u16].into_iter().chain((0..n * K).map(|i| unsafe { *b.ex.at(i) } as u16)).flat_map(|x| x.to_le_bytes()).collect();
+    f.lock().unwrap().write_all(&v).unwrap();
+}
+/// The routed experts of layer li, from the router's products in b.lg and the inputs in b.la to b.xl (summed and normed).
+fn routed(th: &Th, md: &Model, li: usize, m: &Moe, b: &Buf, n: usize, lap: &dyn Fn(usize)) {
+    th.each(n, |t| unsafe { choose(md, m, b, t); b.xl.put(t, b.la.at(t * LAT), LAT); });
+    th.one(|| {
+        note(li, n, b);
+        let mut w = b.work.lock().unwrap();
+        w.set(li, n, |_| true, b);
+        let k: Vec<(usize, usize)> = w.v.chunk_by(|a, b| a.0 == b.0).map(|c| (c[0].0, c.len())).collect();
+        md.far.lock().unwrap().want(li, n, &k);
+        b.wp.store(&mut *w, Release);
+    });
+    experts(th, md, unsafe { &*b.wp.load(Acquire) }, b, b.acc, lap);
+    th.each(n, |t| finish(m, unsafe { b.acc.sl(t * LAT, LAT) }, &b.xl, t));
 }
 /// Runs these tokens after the st.pos there are. `rows`: those whose logits are wanted, in b.logits in their order. The bits do
 /// not depend on how many tokens go together. `seen`: called after each layer (by one thread) with the streams of the last token.
@@ -555,17 +676,25 @@ pub fn forward(pool: &Pool, nt: usize, md: &Model, st: &mut State, b: &Buf, toks
 }
 fn last(b: &Buf, n: usize) -> [&[f32]; S] { std::array::from_fn(|s| unsafe { &*b.x.sl((s * MOST + n - 1) * D, D) }) }
 
-/// a16 nano <gguf> tokens=<int32 file> [n=] [step=1..256] [dump=<f32 file> from=] [gen=] [out=<int32 file>] [ram=GB] [card=layers, 0 for none] [pt=threads] [lout=<f32 file>]
+/// a16 nano <gguf> tokens=<int32 file> [n=] [step=1..256] [dump=<f32 file> from=] [gen=] [out=<int32 file>] [ram=GB] [card=layers, 0 for none] [pt=threads] [draft=tokens guessed at a time] [next=<gguf of the draft layer>] (both two computers only) [lout=<f32 file>]
+/// [routes=<file>] [peer=<address>:<port> of a computer that runs `a16 nano-help`]
 pub fn cli(path: &str, tk: Vec<u32>, arg: impl Fn(&str) -> Option<String>) {
     use std::io::Write;
     let num = |k: &str, d: usize| arg(k).map_or(d, |s| s.parse().unwrap_or_else(|_| panic!("{k}: not a number")));
     let t = std::time::Instant::now();
     let nt = num("pt", 4);
-    let md = Model::load(Path::new(path), (num("ram", 0) as f64 * 1e9) as usize, num("card", L));
+    if let Some(p) = arg("routes") { let _ = ROUTES.set(Mutex::new(std::fs::File::create(p).unwrap())); }
+    let ram = (num("ram", 0) as f64 * 1e9) as usize;
+    let to = arg("peer");
+    let line = to.as_deref().map(pair::reach);
+    let md: &'static Model = Box::leak(Box::new(Model::load(Path::new(path), ram, if to.is_some() { 0 } else { num("card", L) }, to.is_some(), arg("next").as_deref().map(Path::new))));
     println!("loaded in {:.1} s", t.elapsed().as_secs_f64());
     let (step, gen_n, from) = (num("step", MOST).clamp(1, MOST), num("gen", 0), num("from", 0));
     let cap = tk.len() + gen_n + 1;
-    let (pool, mut st, b) = (Pool::new(nt), State::new(cap), Buf::new(&md, cap, nt));
+    enum E { One(Pool, State, Buf), Two(Box<pair::Pair>) }
+    let mut e = match line { Some(a) => E::Two(Box::new(pair::Pair::call(md, path, a, cap, nt))), None => E::One(Pool::new(nt), State::new(cap), Buf::new(md, cap, nt)) };
+    let logits = match &e { E::One(_, _, b) => b.logits, E::Two(p) => p.logits() };
+    if to.is_some() { println!("ready in {:.1} s", t.elapsed().as_secs_f64()); }
     let file = |k: &str| arg(k).map(|p| Mutex::new(std::io::BufWriter::new(std::fs::File::create(p).unwrap())));
     let raw = |v: &[f32]| unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }.to_vec();
     let (dump, lout) = (file("dump"), file("lout"));
@@ -574,32 +703,60 @@ pub fn cli(path: &str, tk: Vec<u32>, arg: impl Fn(&str) -> Option<String>) {
         let v: Vec<f32> = (0..D * S).map(|i| s[i % S][i / S]).collect();
         lout.as_ref().unwrap().lock().unwrap().write_all(&raw(&v)).unwrap();
     };
-    let tell = |what: &str, n: usize, t: std::time::Instant, b: &Buf, md: &Model, was: (u64, u64, u64)| {
+    let now = |e: &E| { let f = md.far.lock().unwrap(); let (a, m, h) = match e { E::One(..) => (f.asked, f.missed, 0), E::Two(p) => p.missed() }; (a, m, f.read(), h) };
+    let tell = |what: &str, n: usize, t: std::time::Instant, e: &mut E, was: (u64, u64, u64, u64)| {
         let s = t.elapsed().as_secs_f64();
         println!("{what}: {n} tokens in {s:.2} s, {:.1} a second", n as f64 / s);
-        for (i, p) in b.prof.iter().enumerate() { println!("  {:22} {:8.2} ms a token", PROF[i], p.swap(0, Relaxed) as f64 / 1e6 / n as f64); }
-        let f = md.far.lock().unwrap();
-        println!("  experts: {} of {} not in memory, {:.1} GB read", f.missed - was.1, f.asked - was.0, (f.read() - was.2) as f64 / 1e9);
+        let v: Vec<(&str, f64)> = match e {
+            E::One(_, _, b) => PROF.iter().zip(&b.prof).map(|(k, p)| (*k, p.swap(0, Relaxed) as f64 / 1e9)).collect(),
+            E::Two(p) => pair::LAPS.iter().zip(&mut p.laps).map(|(k, p)| (*k, std::mem::take(p))).collect(),
+        };
+        for (k, p) in v { println!("  {k:26} {:8.2} ms a token", p * 1e3 / n as f64); }
+        if let E::Two(p) = e { p.by(); p.show(n); }
+        let f = now(e);
+        println!("  experts: {} of {} not in memory, {} on the cards, {:.1} GB read here", f.1 - was.1, f.0 - was.0, f.3 - was.3, (f.2 - was.2) as f64 / 1e9);
     };
-    let now = |md: &Model| { let f = md.far.lock().unwrap(); (f.asked, f.missed, f.read()) };
-    let (t, was) = (std::time::Instant::now(), now(&md));
+    let (t, was) = (std::time::Instant::now(), now(&e));
     let mut end = 0;
     for (i, c) in tk.chunks(step).enumerate() {
         let is_last = i * step + c.len() == tk.len();
         let rows: Vec<usize> = (0..c.len()).filter(|r| dump.is_some() && i * step + r >= from || is_last && r + 1 == c.len()).collect();
-        forward(&pool, nt, &md, &mut st, &b, c, &rows, (is_last && lout.is_some()).then_some(&note));
-        if let Some(f) = &dump { f.lock().unwrap().write_all(&raw(unsafe { b.logits.sl(0, rows.len() * VOCAB) })).unwrap(); }
+        match &mut e { E::One(pool, st, b) => forward(pool, nt, md, st, b, c, &rows, (is_last && lout.is_some()).then_some(&note)), E::Two(p) => p.forward(c, &rows) }
+        if let Some(f) = &dump { f.lock().unwrap().write_all(&raw(unsafe { logits.sl(0, rows.len() * VOCAB) })).unwrap(); }
         end = rows.len().saturating_sub(1);
     }
-    tell("reading", tk.len(), t, &b, &md, was);
-    let best = |r: usize| unsafe { let v = b.logits.sl(r * VOCAB, VOCAB); (0..VOCAB).max_by(|&a, &b| v[a].total_cmp(&v[b]).then(b.cmp(&a))).unwrap() as u32 };
+    tell("reading", tk.len(), t, &mut e, was);
+    let best = |r: usize| unsafe { let v = logits.sl(r * VOCAB, VOCAB); (0..VOCAB).max_by(|&a, &b| v[a].total_cmp(&v[b]).then(b.cmp(&a))).unwrap() as u32 };
     let mut o = vec![best(end)];
     println!("next: {}", o[0]);
     if gen_n > 0 {
-        let (t, was) = (std::time::Instant::now(), now(&md));
-        for _ in 0..gen_n { forward(&pool, nt, &md, &mut st, &b, &[*o.last().unwrap()], &[0], None); o.push(best(0)); }
-        tell("writing", gen_n, t, &b, &md, was);
+        let (t, was) = (std::time::Instant::now(), now(&e));
+        let (most, mut passes, mut right, mut look) = (num("draft", 3).min(pair::DRAFT - 1), 0, 0, Look::new(&tk));
+        let mut guessed = 0;
+        look.push(o[0]);
+        while o.len() <= gen_n {
+            passes += 1;
+            match &mut e {
+                E::One(pool, st, b) => { forward(pool, nt, md, st, b, &[*o.last().unwrap()], &[0], None); o.push(best(0)); }
+                E::Two(p) => {
+                    let mut k = vec![*o.last().unwrap()];
+                    let m = most.min(gen_n - o.len());
+                    let g = look.guess(m);
+                    k.extend(if md.next.is_none() || g.len() >= 3 { g } else { p.draft(k[0], m) });
+                    guessed += k.len() - 1;
+                    p.forward(&k, &(0..k.len()).collect::<Vec<_>>());
+                    let mut a = 0;
+                    loop { let x = best(a); o.push(x); look.push(x); a += 1; if a == k.len() || k[a] != x { break; } }
+                    look.told(k.len() - 1, a - 1);
+                    right += a - 1;
+                    p.keep(k.len(), a);
+                }
+            }
+        }
+        println!("{passes} passes, {right} of {guessed} guesses right");
+        tell("writing", gen_n, t, &mut e, was);
         println!("ids: {o:?}");
         if let Some(p) = arg("out") { std::fs::write(p, o.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>()).unwrap(); }
     }
+    if let E::Two(p) = &mut e { p.end(); }
 }

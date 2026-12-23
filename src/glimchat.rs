@@ -211,46 +211,6 @@ enum To<'a> {
     Tool(Live<'a>),
     Nobody,
 }
-/// The new prompt, but where it has the same text as the tokens read already, those tokens: the model does not always
-/// write a text the way the tokenizer cuts it, and its replies come back as text. Markers and pictures must be the same.
-fn again(tk: &Tok, old: &[u32], new: Vec<u32>) -> Vec<u32> {
-    let d = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
-    if d == old.len() || d == new.len() {
-        return new;
-    }
-    // each token as bytes, a marker or a picture as one value above them; and where each token ends
-    let flat = |v: &[u32]| {
-        let (mut x, mut ends) = (vec![], vec![]);
-        for &t in v {
-            match tk.bytes(t) {
-                b if !b.is_empty() && !tk.is_marker(t) => x.extend(b.iter().map(|&c| c as u64)),
-                _ => x.push(256 + t as u64),
-            }
-            ends.push(x.len());
-        }
-        (x, ends)
-    };
-    let ((a, ea), (b, eb)) = (flat(&old[d..]), flat(&new[d..]));
-    let same = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
-    // the last place both cut a token, within the same text
-    let (mut i, mut j, mut best) = (0, 0, (0, 0));
-    while i < ea.len() && j < eb.len() && ea[i].min(eb[j]) <= same {
-        if ea[i] == eb[j] {
-            best = (i + 1, j + 1);
-            (i, j) = (i + 1, j + 1);
-        } else if ea[i] < eb[j] {
-            i += 1;
-        } else {
-            j += 1;
-        }
-    }
-    if best.0 == 0 {
-        return new;
-    }
-    let mut p = old[..d + best.0].to_vec();
-    p.extend_from_slice(&new[d + best.1..]);
-    p
-}
 fn reply(r: &mut Runner, tk: &Tok, k: &Marks, mut q: Req) {
     let t = Instant::now();
     let (np, size) = (q.pics.len(), q.pics.iter().map(|p| p.w * p.h / CELL / CELL).sum::<usize>());
@@ -263,7 +223,7 @@ fn reply(r: &mut Runner, tk: &Tok, k: &Marks, mut q: Req) {
         println!("{np} pictures of {size} tokens in {:.2} s", t.elapsed().as_secs_f64());
     }
     let mut p = prompt(tk, k, &q, &pics);
-    p = again(tk, &r.st.toks[..r.st.pos], p);
+    p = chat::again(tk, &r.st.toks[..r.st.pos], p);
     let mut to = To::Head(String::new());
     if q.effort == "off" && q.tools.is_empty() {
         tk.encode(" to=user", &mut p);

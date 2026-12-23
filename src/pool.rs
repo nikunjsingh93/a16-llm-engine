@@ -25,6 +25,9 @@ fn cores() -> &'static [usize] {
 }
 #[cfg(target_arch = "x86_64")]
 static FIRST: AtomicUsize = AtomicUsize::new(0);
+/// Keeps this thread on the core at place i.
+#[allow(dead_code)]
+pub fn here(i: usize) { crate::sys::pin(cores()[i]) }
 /// The most threads there are.
 pub fn all() -> usize { cores().len() }
 /// How many read and how many write unless told otherwise: on x86 one a core.
@@ -78,13 +81,15 @@ impl Th<'_> {
     pub fn one(&self, f: impl FnOnce()) { if self.id == 0 { f(); } self.barrier(); }
 }
 impl Pool {
-    pub fn new(n: usize) -> Pool {
+    pub fn new(n: usize) -> Pool { Pool::at(n, 0) }
+    /// The same on the cores from place `first` on.
+    pub fn at(n: usize, first: usize) -> Pool {
         let s = Arc::new(Sh { job: (0..n).map(|_| Pad(AtomicUsize::new(0))).collect(), f: Pad(Cell::new(None)), arrived: Pad(AtomicUsize::new(0)), epoch: Pad(AtomicUsize::new(0)), next: Pad(AtomicUsize::new(0)), done: Pad(AtomicUsize::new(0)) });
-        crate::sys::pin(cores()[0]);
+        crate::sys::pin(cores()[first]);
         let th = (1..n).map(|id| {
             let s = s.clone();
             std::thread::Builder::new().stack_size(8 << 20).spawn(move || {
-                crate::sys::pin(cores()[id]);
+                crate::sys::pin(cores()[first + id]);
                 let mut seen = 0;
                 loop {
                     let t = std::time::Instant::now();
