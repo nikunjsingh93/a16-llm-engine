@@ -91,7 +91,7 @@ fn settings(text: &str) -> Result<Vec<(String, String)>, String> {
         let (k, v) = (k.trim().to_ascii_lowercase(), v.split('#').next().unwrap().trim().trim_matches('"'));
         let within = match k.as_str() {
             "ctx" => 2048..=262144,
-            "nanoctx" => 2048..=65536,
+            "nanoctx" => 2048..=131072,
             "port" => 1..=65535,
             "drafts" => 0..=3,
             // (Muse Glimmer's own)
@@ -182,14 +182,15 @@ fn eye_file(model: &std::path::Path) -> Option<std::path::PathBuf> {
     match arg("mmproj") {
         Some(p) if p == "off" => None,
         Some(p) => Some(p.into()),
-        None => {
-            let d = std::fs::read_dir(model.parent()?).ok()?;
-            let mut v: Vec<_> = d.flatten().map(|e| e.path()).collect();
-            v.retain(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("mmproj")));
-            v.sort();
-            v.into_iter().next()
-        }
+        None => eye_beside(model),
     }
+}
+fn eye_beside(model: &std::path::Path) -> Option<std::path::PathBuf> {
+    let d = std::fs::read_dir(model.parent()?).ok()?;
+    let mut v: Vec<_> = d.flatten().map(|e| e.path()).collect();
+    v.retain(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("mmproj") && !n.to_string_lossy().ends_with(".part")));
+    v.sort();
+    v.into_iter().next()
 }
 fn eye(model: &std::path::Path) -> Option<vision::Tower> {
     vision::Tower::open(&eye_file(model)?).map_err(|e| eprintln!("no pictures: {e}")).ok()
@@ -273,8 +274,9 @@ fn gate() {
         if !std::path::Path::new(&f).is_file() { stop(format!("nano: no model at {f}")) }
         let Some(peer) = arg("peer") else { stop("nano needs the setting peer too: <address>:<port> of the computer that runs a16 nano-help".into()) };
         let ctx = num("nanoctx", 65536);
-        models.push(serve::entry(&serve::NANO, ctx, 0).text(false));
-        args.push(vec!["serve".into(), f, format!("peer={peer}"), format!("ctx={ctx}")]);
+        let most = if eye_beside(std::path::Path::new(&f)).is_some() { num("most", 1024).max(64) } else { 0 };
+        models.push(serve::entry(&serve::NANO, ctx, most).text(false));
+        args.push(vec!["serve".into(), f, format!("peer={peer}"), format!("ctx={ctx}"), format!("most={}", most.max(64))]);
     }
     gate::run(gate::Conf {
         host: arg("host").unwrap_or("127.0.0.1".into()),
@@ -303,6 +305,10 @@ fn main() {
         let mut tk: Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
         tk.truncate(num("n", tk.len()));
         return glimrun::cli(&std::env::args().nth(2).unwrap(), tk);
+    }
+    #[cfg(gpu)]
+    if std::env::args().nth(1).as_deref() == Some("nano-see") {
+        return nano::eye::alone(&std::env::args().nth(2).unwrap(), &arg("image").expect("image=<file>"), arg("out").as_deref(), num("most", 1024));
     }
     #[cfg(gpu)]
     if std::env::args().nth(1).as_deref() == Some("nano-help") {

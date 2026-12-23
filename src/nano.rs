@@ -9,6 +9,8 @@
 mod card;
 #[path = "gpu/pair.rs"]
 pub mod pair;
+#[path = "gpu/nanoeye.rs"]
+pub mod eye;
 use crate::attn::{HD, pack_q, scores, softmax, values};
 use crate::b32::{self, B32, Xs, product};
 use crate::delta;
@@ -527,7 +529,8 @@ impl Look {
         if p == 0 { return vec![]; }
         let same = (0..p.min(24)).take_while(|&i| self.t[p - 1 - i] == self.t[n - 1 - i]).count();
         let k = if same >= 8 { most } else if self.luck < 0.2 && same < 5 { 0 } else { (same as f32 * self.luck * 1.5) as usize };
-        self.t[p..(p + k.min(most)).min(n)].to_vec()
+        // (a picture's rows are no guess)
+        self.t[p..(p + k.min(most)).min(n)].iter().copied().take_while(|&t| t < crate::model::PIC).collect()
     }
     /// Of the last `n` guesses `a` were right.
     pub fn told(&mut self, n: usize, a: usize) { if n > 0 { self.luck = self.luck * 0.8 + 0.2 * a as f32 / n as f32; } }
@@ -677,7 +680,7 @@ pub fn forward(pool: &Pool, nt: usize, md: &Model, st: &mut State, b: &Buf, toks
 fn last(b: &Buf, n: usize) -> [&[f32]; S] { std::array::from_fn(|s| unsafe { &*b.x.sl((s * MOST + n - 1) * D, D) }) }
 
 /// a16 nano <gguf> tokens=<int32 file> [n=] [step=1..256] [dump=<f32 file> from=] [gen=] [out=<int32 file>] [ram=GB] [card=layers, 0 for none] [pt=threads] [draft=tokens guessed at a time] [next=<gguf of the draft layer>] (both two computers only) [lout=<f32 file>]
-/// [routes=<file>] [peer=<address>:<port> of a computer that runs `a16 nano-help`]
+/// [routes=<file>] [peer=<address>:<port> of a computer that runs `a16 nano-help`] [image=<file> mmproj=<gguf>, with peer=]
 pub fn cli(path: &str, tk: Vec<u32>, arg: impl Fn(&str) -> Option<String>) {
     use std::io::Write;
     let num = |k: &str, d: usize| arg(k).map_or(d, |s| s.parse().unwrap_or_else(|_| panic!("{k}: not a number")));
@@ -716,6 +719,11 @@ pub fn cli(path: &str, tk: Vec<u32>, arg: impl Fn(&str) -> Option<String>) {
         let f = now(e);
         println!("  experts: {} of {} not in memory, {} on the cards, {:.1} GB read here", f.1 - was.1, f.0 - was.0, f.3 - was.3, (f.2 - was.2) as f64 / 1e9);
     };
+    // (a picture whose rows are the tokens from 1 << 31 on)
+    if let (E::Two(p), Some(f), Some(m)) = (&mut e, arg("image"), arg("mmproj")) {
+        let q = crate::image::decode(&std::fs::read(f).unwrap()).unwrap();
+        p.see(&eye::Eye::open(Path::new(&m)).unwrap(), 0, &q, eye::fit(q.w, q.h, num("most", 1024)));
+    }
     let (t, was) = (std::time::Instant::now(), now(&e));
     let mut end = 0;
     for (i, c) in tk.chunks(step).enumerate() {

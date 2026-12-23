@@ -20,10 +20,16 @@ pub struct About {
     pub top_k: f64,
     /// the size a picture is read at
     pub fit: fn(usize, usize, usize) -> (usize, usize),
+    /// and what brings it to that size here, if that isn't the tower's own work
+    pub size: Option<fn(&Pixmap, usize, usize) -> Pixmap>,
 }
 pub const NAME: &str = "qwen4-35b-a3b";
-pub const QWEN: About = About { name: NAME, title: "Qwen4 35B", efforts: &["low", "high", "xhigh"], top_k: 20.0, fit: vision::fit };
-pub const NANO: About = About { name: "mistral-5-nano", title: "Mistral 5 Nano", efforts: &["low", "high", "xhigh"], top_k: 0.0, fit: vision::fit };
+pub const QWEN: About = About { name: NAME, title: "Qwen4 35B", efforts: &["low", "high", "xhigh"], top_k: 20.0, fit: vision::fit, size: Some(Pixmap::resize) };
+pub const NANO: About = About { name: "mistral-5-nano", title: "Mistral 5 Nano", efforts: &["low", "high", "xhigh"], top_k: 0.0, fit: nano_fit, size: None };
+#[cfg(gpu)]
+use crate::nano::eye::fit as nano_fit;
+#[cfg(not(gpu))]
+use vision::fit as nano_fit;
 pub static ABOUT: std::sync::OnceLock<About> = std::sync::OnceLock::new();
 fn about() -> &'static About {
     ABOUT.get_or_init(|| QWEN)
@@ -392,7 +398,7 @@ fn picture(u: &str, most: usize) -> Result<Pixmap, String> {
     let d = d.ok_or("a picture is sent as a data URL: data:image/png;base64,...")?.1;
     let p = image::decode(&image::base64(d).ok_or("a picture's base64 is broken")?)?;
     let (w, h) = (about().fit)(p.w, p.h, most);
-    Ok(p.resize(w, h))
+    Ok(match about().size { Some(f) => f(&p, w, h), None => p })
 }
 fn chat_api(mut w: TcpStream, q: J, tx: Sender<Req>, most: usize) -> std::io::Result<()> {
     let msgs = q.get("messages").arr().to_vec();

@@ -186,7 +186,7 @@ pub fn serve(path: &Path, ctx: usize, port: u16, most: usize) {
     let mut r = Runner::new(md, dr.as_deref(), ctx, glimrun::conf());
     let tk = tk.join().unwrap();
     let k = Marks::new(&tk);
-    let _ = serve::ABOUT.set(About { name: "muse-glimmer-1.5-30b", title: "Muse Glimmer 1.5", efforts: &["low", "medium", "high", "xhigh"], top_k: 64.0, fit: glimeye::fit });
+    let _ = serve::ABOUT.set(About { name: "muse-glimmer-1.5-30b", title: "Muse Glimmer 1.5", efforts: &["low", "medium", "high", "xhigh"], top_k: 64.0, fit: glimeye::fit, size: Some(crate::image::Pixmap::resize) });
     let file = crate::arg("mmproj").map(Into::into).or_else(|| glimrun::beside(path, "mmproj"));
     r.eye = file.filter(|f| f.as_os_str() != "off").map(|f: std::path::PathBuf| glimeye::Tower::open(&f).unwrap_or_else(|e| {
         eprintln!("{e}");

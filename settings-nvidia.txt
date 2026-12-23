@@ -54,5 +54,5 @@ block = 2048
 # `a16 nano-help <the same .gguf> at=<address>:<port>` waits on the second. Requests that name the model mistral-5-nano go to it; only one is in memory.
 # nano = /path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf
 # peer = 10.0.0.2:5012
-# Its longest chat, at most 64k. It takes memory from the experts only as a chat grows.
+# Its longest chat, at most 128k. It takes the card's memory from the experts only as a chat grows; much past 64k also 0.5 GB or more of each laptop's.
 # nanoctx = 64k

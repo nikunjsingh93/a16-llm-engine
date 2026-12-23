@@ -252,7 +252,7 @@ Part of the x86-64 Linux build; used if the driver is there and the card fits (`
 ## Mistral 5 Nano (x86-64 Linux, with or without an NVIDIA card)
 
 Tests: `a16 nano <gguf> tokens=<int32 file> [n= step=1..256 dump= from= gen= out= ram=GB card=layers pt=threads]`, on two laptops also `peer= next= draft=`. The server and chat take two
-laptops (`scripts/nano.sh`, `a16 serve <gguf> peer=`, `a16 nano-help`), or the launcher (`nano=`, `peer=`, `nanoctx=`; below). No pictures, no JSON schemas.
+laptops (`scripts/nano.sh`, `a16 serve <gguf> peer=`, `a16 nano-help`), or the launcher (`nano=`, `peer=`, `nanoctx=`; below). Pictures with the `mmproj-` file beside the model (below). No JSON schemas.
 
 - The file is ggml-org's MXFP4 GGUF (architecture `nemochonk`), used as it is: nothing is written beside it. 40 blocks over three residual streams, 32 with Gated DeltaProduct
   (three DeltaNet steps a token; only the first forgets, only the last is read), 8 with attention over the 2,048 best positions, 28 with 10 of 512 experts in a latent width of 768.
@@ -279,7 +279,13 @@ laptops (`scripts/nano.sh`, `a16 serve <gguf> peer=`, `a16 nano-help`), or the l
 - Steps back: the last pass's tokens (`keep`), or to the one kept state, before a prompt's last token (`mark`, `rewind`). Any other change of the chat's start is read again.
 - The attention's caches lie on the cards, a position's of all layers together (13.8 KB), from the start of what is free there; experts fill it from the end. `Dir::open` says how many places the chat's
   length leaves, and those beyond go before a pass needs them. So a large `ctx` costs nothing until it is used: 275 + 272 experts at the start with 64k, about one fewer on each card for every 240 tokens.
-  64k is the most that fits (the engine says so if not). `A16_STEP=24` makes each position take 24 times the memory: the way to test a full context with a short text.
+  Past what the cards hold (`Pair::near`: position 40,158 with 92k, 54,693 with 64k), a position leaves only its index key on the card (4.6 KB; each token looks at all of them) and its keys and values lie in the
+  computer's memory, in place of experts there (0.5 GB on each with 92k), as a token reads only 2,048 of these. Each card always keeps 32 experts. The engine says how much fits if a `ctx` does not; the setting
+  takes up to 128k. To test this with a short text: `A16_NEAR=500` (the split at that position) and `A16_STEP=34` (each position takes 34 times the memory on the card).
+- Pictures (`src/gpu/nanoeye.rs`, kernels at the end of `nano.cu`): Pixtral's tower, on the first computer's card. `Pair::see` lends it the memory that the context and the experts share: what lies there waits in
+  normal memory meanwhile (160 to 400 MB). The rows go to the second computer too; their tokens are `PIC + number * CELLS + row`, as in `model.rs`. The weights are the file's int8, but the inputs of its products
+  stay f32: rounded to int8, as llama.cpp does on a processor, some rows come out quite different (cosine 0.3). Resizing is OpenCV's bicubic, not rounded. `most` cells a picture (1,024; the model takes 3,025).
+  `a16 nano-see <mmproj> image= out=` runs it alone; `a16 nano ... peer= image= mmproj=` puts a picture under the tokens from 1 << 31 on. A picture of 431 tokens takes 4 to 6 s, one of 1,000 about 15.
 - The launcher (`gate.rs`, `Conf::second`): a request that names `mistral-5-nano` goes to it, any other to the first model. The other one is unloaded once its requests are done. The second computer runs
   `a16 nano-help` as a service that restarts: it takes memory only when called, and refuses with less than 9 GB free. Silence for 20 s in a pass (300 while loading) ends either side; the helper also
   ends after two minutes without the first one's beat.

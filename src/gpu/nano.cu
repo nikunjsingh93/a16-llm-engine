@@ -193,18 +193,20 @@ G void njoin(const int *R_ mine, const float *R_ ms, const int *R_ other, const 
     for (int i = id; i < w / 32; i += 256) { qs[t * (w / 16) + s * (w / 32) + i] = ms[t * (w / 32) + i]; qs[t * (w / 16) + (1 - s) * (w / 32) + i] = os[t * (w / 32) + i]; }
 }
 // big: a token's [8 queries | key | value | index key]. Key and value go to the caches as f16, the index key normed. In all
-// three caches a position is `st` bytes after the one before: between them lie the other layers'.
+// three caches a position is `st` bytes after the one before: between them lie the other layers'. Positions from `lim` on have
+// their keys and values in the computer's memory (at K2 and V2, `sh2` bytes apart), and on the card only the index key (IK2, `si`).
 #define POS(T, p, i) ((T *)((size_t)(p) + (size_t)(i) * st))
+#define FAR(T, p, i, p2, s2) ((i) < lim ? POS(T, p, i) : (T *)((size_t)(p2) + (size_t)((i) - lim) * s2))
 enum { YA = 8 * HD + 2 * HD + 128 };
-G void nkv(const float *R_ big, const float *R_ kw, const float *R_ kb, u16 *R_ K, u16 *R_ V, float *R_ IK, int pos0, int st) {
+G void nkv(const float *R_ big, const float *R_ kw, const float *R_ kb, u16 *R_ K, u16 *R_ V, float *R_ IK, int pos0, int st, int lim, u16 *R_ K2, u16 *R_ V2, float *R_ IK2, int sh2, int si) {
     __shared__ float sh[8][1];
     const int t = blockIdx.x, id = threadIdx.x; const int p = pos0 + t; const float *b = big + (size_t)t * YA + 8 * HD;
-    POS(u16, K, p)[id] = tohalf(b[id]); POS(u16, V, p)[id] = tohalf(b[HD + id]);
+    FAR(u16, K, p, K2, sh2)[id] = tohalf(b[id]); FAR(u16, V, p, V2, sh2)[id] = tohalf(b[HD + id]);
     const bool on = id < 128; const float x = on ? b[2 * HD + id] : 0; float m[1] = {x};
     sum<1, 8>(m, sh);
     const float d = on ? x - m[0] / 128 : 0; float v[1] = {d * d};
     sum<1, 8>(v, sh);
-    if (on) POS(float, IK, p)[id] = d / sqrtf(v[0] / 128 + 1e-6f) * kw[id] + kb[id];
+    if (on) FAR(float, IK, p, IK2, si)[id] = d / sqrtf(v[0] / 128 + 1e-6f) * kw[id] + kb[id];
 }
 // The index's query before its product: x normed (mean and deviation), as int8; and the weights of its 4 heads. 96 threads.
 G void nln(const float *R_ x, const float *R_ w, const float *R_ b, const float *R_ proj, int *R_ q, float *R_ qs, float *R_ hw) {
@@ -222,10 +224,10 @@ G void nln(const float *R_ x, const float *R_ w, const float *R_ b, const float 
 }
 // F[token][position]: over the 4 heads, the sum of the positive products times the head's weight, as an unsigned number of the
 // same order. A block has 8 tokens and 32 positions.
-G void nscore(const float4 *R_ iq, const float *R_ hw, const float4 *R_ IK, unsigned *R_ F, int fs, int pos0, int n, int st) {
+G void nscore(const float4 *R_ iq, const float *R_ hw, const float4 *R_ IK, unsigned *R_ F, int fs, int pos0, int n, int st, int lim, const float4 *R_ IK2, int si) {
     __shared__ float4 P[32][32], Q[8][128];
     const int id = threadIdx.x, p0 = blockIdx.x * 32, t0 = blockIdx.y * 8, p = p0 + id % 32, t = t0 + id / 32;
-    FOR(i, 4) { const int j = i * 256 + id; if (p0 + j / 32 < pos0 + n) P[j / 32][j % 32] = POS(const float4, IK, p0 + j / 32)[j % 32]; if (t0 + j / 128 < n) Q[j / 128][j % 128] = iq[(size_t)(t0 + j / 128) * 128 + j % 128]; }
+    FOR(i, 4) { const int j = i * 256 + id; if (p0 + j / 32 < pos0 + n) P[j / 32][j % 32] = FAR(const float4, IK, p0 + j / 32, IK2, si)[j % 32]; if (t0 + j / 128 < n) Q[j / 128][j % 128] = iq[(size_t)(t0 + j / 128) * 128 + j % 128]; }
     __syncthreads();
     if (t >= n || p > pos0 + t) return;
     float a[4] = {0, 0, 0, 0}, f = 0;
@@ -258,13 +260,13 @@ G void npick(const unsigned *R_ F, int *R_ sel, int fs, int pos0) {
 }
 // Scores of the 8 queries against a part's 256 positions, 32 a warp: the warp reads a position's 512 bytes at once. And
 // each head's largest.
-G void nkeys(const float *R_ big, const u16 *R_ K, const int *R_ sel, float *R_ W, float *R_ M, int pos0, int st) {
+G void nkeys(const float *R_ big, const u16 *R_ K, const int *R_ sel, float *R_ W, float *R_ M, int pos0, int st, int lim, const u16 *R_ K2, int sh2) {
     __shared__ float sh[8][8];
     const int t = blockIdx.x, pt = blockIdx.y, id = threadIdx.x, c = id % 32, np = pos0 + t + 1, cnt = min(np, (int)TOP); const float *q = big + (size_t)t * YA; float y[8][8], m[8];
     FOR(h, 8) { m[h] = -1e30f; FOR(i, 8) y[h][i] = q[h * HD + c * 8 + i]; }
     for (int j = 0; j < 32; j++) {
         const int i = pt * PART + id / 32 * 32 + j; if (i >= cnt) break;
-        const uint4 k = POS(const uint4, K, np > TOP ? sel[t * TOP + i] : i)[c]; const unsigned w[4] = {k.x, k.y, k.z, k.w};
+        const int p = np > TOP ? sel[t * TOP + i] : i; const uint4 k = FAR(const uint4, K, p, K2, sh2)[c]; const unsigned w[4] = {k.x, k.y, k.z, k.w};
         float a[8]; FOR(h, 8) a[h] = 0;
         FOR(e, 4) { const float lo = half((u16)w[e]), hi = half((u16)(w[e] >> 16)); FOR(h, 8) a[h] = fmaf(hi, y[h][e * 2 + 1], fmaf(lo, y[h][e * 2], a[h])); }
         FOR(h, 8) for (int d = 16; d; d >>= 1) a[h] += __shfl_xor_sync(~0u, a[h], d);
@@ -276,13 +278,13 @@ G void nkeys(const float *R_ big, const u16 *R_ K, const int *R_ sel, float *R_ 
     if (id < 8) { float a = sh[0][id]; for (int w = 1; w < 8; w++) a = fmaxf(a, sh[w][id]); M[(t * 8 + pt) * 8 + id] = a; }
 }
 // a part's sums: the weights (not yet divided by their sum), and the values times them
-G void nvals(const u16 *R_ V, const int *R_ sel, const float *R_ W, const float *R_ M, float *R_ PO, float *R_ PS, int pos0, int st) {
+G void nvals(const u16 *R_ V, const int *R_ sel, const float *R_ W, const float *R_ M, float *R_ PO, float *R_ PS, int pos0, int st, int lim, const u16 *R_ V2, int sh2) {
     __shared__ float sh[8][32][32], sw[8][8];
     const int t = blockIdx.x, pt = blockIdx.y, id = threadIdx.x, c = id % 32, np = pos0 + t + 1, cnt = min(np, (int)TOP); float o[8][8], m[8], s[8];
     FOR(h, 8) { s[h] = 0; m[h] = -1e30f; for (int i = 0; i * PART < cnt; i++) m[h] = fmaxf(m[h], M[(t * 8 + i) * 8 + h]); FOR(i, 8) o[h][i] = 0; }
     for (int j = 0; j < 32; j++) {
         const int i = pt * PART + id / 32 * 32 + j; if (i >= cnt) break;
-        const uint4 k = POS(const uint4, V, np > TOP ? sel[t * TOP + i] : i)[c]; const unsigned w[4] = {k.x, k.y, k.z, k.w};
+        const int p = np > TOP ? sel[t * TOP + i] : i; const uint4 k = FAR(const uint4, V, p, V2, sh2)[c]; const unsigned w[4] = {k.x, k.y, k.z, k.w};
         float x[8]; FOR(e, 4) { x[e * 2] = half((u16)w[e]); x[e * 2 + 1] = half((u16)(w[e] >> 16)); }
         FOR(h, 8) { const float a = expf((W[((size_t)t * TOP + i) * 8 + h] - m[h]) * 0.0625f); s[h] += a; FOR(e, 8) o[h][e] = fmaf(a, x[e], o[h][e]); }
     }
@@ -375,3 +377,85 @@ G void nlay(const unsigned char *R_ raw, unsigned char *R_ W, int a, int b) {
     }
 }
 G void nzero(long long *R_ a, int n) { for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) a[i] = 0; }
+
+// ---- pictures (nanoeye.rs) ----
+enum { EN = 2048, EH = 128 };
+// y[t][r] = the sum over c of x[t][c] w[r][c] (TR: w[c][r]), all f32. A block's IR x IT threads make RR x TT each.
+template <int TR, int RR, int IR, int TT, int IT> DV void egemm(const float *R_ w, const float *R_ x, float *R_ y, int rows, int cols, int n, int ws, int xs, int ys) {
+    enum { K = 8, NR = RR * IR, NT = TT * IT, N = IR * IT };
+    __shared__ float sw[K][NR], sx[K][NT];
+    const int id = threadIdx.x, ir = id % IR, it = id / IR, r0 = blockIdx.x * NR, t0 = blockIdx.y * NT; float a[RR][TT];
+    FOR(i, RR) FOR(j, TT) a[i][j] = 0;
+    for (int c0 = 0; c0 < cols; c0 += K) {
+        FOR(i, K * NR / N) { const int j = i * N + id, r = r0 + j / K, c = c0 + j % K; sw[j % K][j / K] = r < rows && c < cols ? w[TR ? (size_t)c * ws + r : (size_t)r * ws + c] : 0; }
+        FOR(i, K * NT / N) { const int j = i * N + id, t = t0 + j / K, c = c0 + j % K; sx[j % K][j / K] = t < n && c < cols ? x[(size_t)t * xs + c] : 0; }
+        __syncthreads();
+        FOR(k, K) {
+            float p[RR], q[TT]; FOR(i, RR) p[i] = sw[k][ir * RR + i]; FOR(i, TT) q[i] = sx[k][it * TT + i];
+            FOR(i, RR) FOR(j, TT) a[i][j] = fmaf(p[i], q[j], a[i][j]);
+        }
+        __syncthreads();
+    }
+    FOR(i, RR) FOR(j, TT) { const int r = r0 + ir * RR + i, t = t0 + it * TT + j; if (r < rows && t < n) y[(size_t)t * ys + r] = a[i][j]; }
+}
+G void escore(const float *w, const float *x, float *y, int rows, int cols, int n, int ws, int xs, int ys) { egemm<0, 4, 16, 8, 16>(w, x, y, rows, cols, n, ws, xs, ys); }
+G void eval(const float *w, const float *x, float *y, int rows, int cols, int n, int ws, int xs, int ys) { egemm<1, 4, 16, 8, 16>(w, x, y, rows, cols, n, ws, xs, ys); }
+// a patch's row normed, times w. 64 threads.
+G void enorm(const float *x, const float *R_ w, float *o) {
+    __shared__ float sh[2][1];
+    const int t = blockIdx.x, id = threadIdx.x; float v[32], m[1] = {0};
+    FOR(i, 32) { v[i] = x[(size_t)t * EN + id * 32 + i]; m[0] += v[i] * v[i]; }
+    sum<1, 2>(m, sh);
+    const float k = 1.f / sqrtf(m[0] / EN + 1e-5f);
+    FOR(i, 32) { v[i] = v[i] * k * w[id * 32 + i]; o[(size_t)t * EN + id * 32 + i] = v[i]; }
+}
+// The queries and keys turned by their patch's place, in pairs of neighbours: a head's first half by the line, the other by
+// the column.
+G void eturn(float *R_ z, int pw) {
+    const int t = blockIdx.x, id = threadIdx.x; float *b = z + (size_t)t * 3 * EN;
+    const int k = id % 64, i = k % 32; const float by = (float)(k < 32 ? t / pw : t % pw) * powf(10000.f, -(float)(4 * i + (k < 32 ? 0 : 2)) / EH), c = cosf(by), s = sinf(by);
+    for (int h = id / 64; h < 32; h += 2) { float *p = b + h * EH + 2 * k; const float x = p[0], y = p[1]; p[0] = x * c - y * s; p[1] = x * s + y * c; }
+}
+// a softmax over the n scores of a patch
+G void esoft(float *R_ s, int n) {
+    __shared__ float sh[8][1], s2[8]; const int id = threadIdx.x; float *p = s + (size_t)blockIdx.x * n, m = -1e30f, a[1] = {0};
+    for (int i = id; i < n; i += 256) m = fmaxf(m, p[i]);
+    for (int d = 16; d; d >>= 1) m = fmaxf(m, __shfl_xor_sync(~0u, m, d));
+    if (id % 32 == 0) s2[id / 32] = m;
+    __syncthreads();
+    FOR(w, 8) m = fmaxf(m, s2[w]);
+    for (int i = id; i < n; i += 256) { const float e = expf((p[i] - m) * 0.08838834764831845f); p[i] = e; a[0] += e; }
+    sum<1, 8>(a, sh);
+    const float k = 1.f / a[0];
+    for (int i = id; i < n; i += 256) p[i] *= k;
+}
+G void eadd(float *R_ x, const float *R_ y) { FOR(j, 16) { const size_t i = (size_t)blockIdx.x * EN + j * 128 + threadIdx.x; x[i] += y[i]; } }
+// a cell's 2 x 2 patches, `pw` of these a line: each channel's four numbers together
+G void emerge(const float *R_ y, float *R_ o, int pw) {
+    const int b = blockIdx.x, cx = b % (pw / 2), cy = b / (pw / 2);
+    FOR(j, 32) { const int i = j * 256 + threadIdx.x, k = i % 4; o[(size_t)b * 4 * EN + i] = y[((size_t)(2 * cy + k / 2) * pw + 2 * cx + k % 2) * EN + i / 4]; }
+}
+// o = the int8 matrix (as for `nm`) times rows of f32, which are not rounded here: a block has 128 rows of it
+// and 128 of x, as the card's memory is what they wait for
+G void efull(const int *R_ W, const u16 *R_ ws, const float *R_ x, float *R_ O, int rows, int cols, int xs, int ys, int n) {
+    enum { NR = 128, NT = 128, RR = 8, TT = 8 };
+    __shared__ float w[8][NR], s[8][NT];
+    const int id = threadIdx.x, ir = id % 16, it = id / 16, r0 = blockIdx.x * NR, t0 = blockIdx.y * NT;
+    float y[RR][TT]; FOR(i, RR) FOR(j, TT) y[i][j] = 0;
+    for (int g = 0; g < cols / 8; g++) {
+        // (8 columns: two words of a row)
+        const int c = id % 128, k = id / 128, r = r0 + c; const int z = r < rows ? W[(size_t)(g * 2 + k) * rows + r] : 0; const float u = r < rows ? half(ws[(size_t)(g / 4) * rows + r]) : 0;
+        FOR(b, 4) w[k * 4 + b][c] = (float)(i8)(z >> (8 * b)) * u;
+        FOR(i, 4) { const int j = i * 256 + id, t = t0 + j / 8; s[j % 8][j / 8] = t < n ? x[(size_t)t * xs + g * 8 + j % 8] : 0; }
+        __syncthreads();
+        FOR(k, 8) {
+            float p[RR], q[TT]; FOR(i, RR) p[i] = w[k][ir * RR + i]; FOR(j, TT) q[j] = s[k][it * TT + j];
+            FOR(i, RR) FOR(j, TT) y[i][j] = fmaf(p[i], q[j], y[i][j]);
+        }
+        __syncthreads();
+    }
+    FOR(i, RR) FOR(j, TT) { const int r = r0 + ir * RR + i, t = t0 + it * TT + j; if (r < rows && t < n) O[(size_t)t * ys + r] = y[i][j]; }
+}
+// the feed-forward's middle, [gate | up] in a row: SiLU(gate) times up, where gate was. 256 threads.
+G void eswi(float *R_ x, int cols) { float *p = x + (size_t)blockIdx.x * 2 * cols; for (int i = threadIdx.x; i < cols; i += 256) p[i] = p[i] * sig(p[i]) * p[cols + i]; }
+G void egelu(float *R_ x, int cols) { float *p = x + (size_t)blockIdx.x * cols; for (int i = threadIdx.x; i < cols; i += 256) { const float a = p[i]; p[i] = a * sig(2 * 0.79788456f * a * (1 + 0.044715f * a * a)); } }

@@ -61,6 +61,27 @@ impl Pixmap {
         let rgb: Vec<u8> = cur.iter().map(|&v| clip8(v + 0.5)).collect();
         Pixmap { w, h, rgb }
     }
+    /// The same with OpenCV's bicubic filter (four pixels each way, also when the picture shrinks), which Mistral's models learned with.
+    #[cfg(gpu)]
+    /// What it gives is not rounded.
+    pub fn cubic(&self, w: usize, h: usize) -> Vec<f32> {
+        if (self.w, self.h) == (w, h) { return self.rgb.iter().map(|&v| v as f32).collect(); }
+        let f = |from: usize, to: usize| -> Vec<([usize; 4], [f32; 4])> {
+            (0..to).map(|i| {
+                const A: f32 = -0.75;
+                let at = ((i as f64 + 0.5) * (from as f64 / to as f64) - 0.5) as f32;
+                let (x, y) = (at - at.floor(), 1.0 - (at - at.floor()));
+                let w = [A * x * y * y, ((A + 2.0) * x - (A + 3.0)) * x * x + 1.0, ((A + 2.0) * y - (A + 3.0)) * y * y + 1.0];
+                (std::array::from_fn(|j| (at.floor() as isize + j as isize - 1).clamp(0, from as isize - 1) as usize), [w[0], w[1], w[2], 1.0 - w[0] - w[1] - w[2]])
+            }).collect()
+        };
+        let (cols, rows) = (f(self.w, w), f(self.h, h));
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        for (ys, wy) in &rows { for (xs, wx) in &cols { for c in 0..3 {
+            rgb.push((0..4).map(|j| (0..4).map(|i| self.rgb[(ys[j] * self.w + xs[i]) * 3 + c] as f32 * wx[i]).sum::<f32>() * wy[j]).sum::<f32>());
+        } } }
+        rgb
+    }
     /// As a PNG file, not compressed.
     pub fn png(&self) -> Vec<u8> {
         let raw: Vec<u8> = self.rgb.chunks(self.w * 3).flat_map(|r| std::iter::once(&0u8).chain(r)).copied().collect();

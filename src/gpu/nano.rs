@@ -29,9 +29,12 @@ pub fn fit(cu: &Cu, g: &Gguf) -> usize {
     (0..L).take_while(|&l| { let n = size(g, l); let ok = n <= room; room = room.saturating_sub(n); ok }).count()
 }
 /// One piece of the card's memory, handed out in parts: the driver would round each up to 2 MB.
-pub(super) struct Room { cu: &'static Cu, pub(super) at: Cell<u64>, pub(super) end: u64 }
+/// (`again`: what is put there will be read from its file another time)
+pub(super) struct Room { cu: &'static Cu, pub(super) at: Cell<u64>, pub(super) end: u64, again: bool }
 impl Room {
-    pub(super) fn new(cu: &'static Cu, n: usize) -> Room { let p = cu.alloc(n); Room { cu, at: Cell::new(p), end: p + n as u64 } }
+    pub(super) fn new(cu: &'static Cu, n: usize) -> Room { let p = cu.alloc(n); Room { cu, at: Cell::new(p), end: p + n as u64, again: false } }
+    /// the same in memory that is there already
+    pub(super) fn over(cu: &'static Cu, p: u64, n: usize) -> Room { Room { cu, at: Cell::new(p.next_multiple_of(256)), end: p + n as u64, again: true } }
     pub(super) fn alloc(&self, n: usize) -> u64 {
         let p = self.at.get();
         self.at.set(p + n.next_multiple_of(256) as u64);
@@ -84,8 +87,12 @@ pub(super) fn put(cu: &Room, g: &Gguf, parts: &[(String, usize, usize)], (c0, c1
     }
     let o = W { w: cu.alloc(rows * cols), s: cu.alloc(rows * cols / 16), rows, cols };
     unsafe { cu.cu.up(o.w, w.sl(0, rows * cols / 4)); cu.cu.up(o.s, s.sl(0, rows * cols / 32)); }
-    for (t, ..) in &parts { g.done(t); }
+    if !cu.again { for (t, ..) in &parts { g.done(t); } }
     o
+}
+/// o = w times n rows of f32, `xs` apart
+pub(super) fn exact(cu: &Cu, w: &W, x: u64, xs: usize, o: u64, ys: usize, n: usize) {
+    cu.go("efull", w.rows.div_ceil(128), n.div_ceil(128), 256, &[w.w, w.s, x, o, w.rows as u64, w.cols as u64, xs as u64, ys as u64, n as u64]);
 }
 /// o = w times the n rows in q (int8, scales in s), `ys` numbers a row
 pub(super) fn product(cu: &Cu, w: &W, q: u64, s: u64, o: u64, ys: usize, n: usize) {

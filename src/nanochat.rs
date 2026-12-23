@@ -1,10 +1,13 @@
 //! Mistral 5 Nano's chat format, and its side of the server: a16 serve <gguf> peer=<address>:<port of `a16 nano-help`>.
 use crate::chat::{self, W};
 use crate::json::{J, obj, s};
-use crate::nano::{Look, Model, pair::{self, DRAFT, Pair}};
+use crate::image::Pixmap;
+use crate::model::{CELLS, PIC};
+use crate::nano::{Look, Model, eye::{self, Eye}, pair::{self, DRAFT, Pair}};
 use crate::run::Stats;
 use crate::serve::{self, Ev, Req, Rng, Samp, pick};
 use crate::tok::Tok;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -12,7 +15,7 @@ const VOCAB: usize = crate::nano::VOCAB;
 
 struct Marks {
     bos: u32, eos: u32, inst: u32, uninst: u32, system: u32, unsystem: u32, tools: u32, untools: u32, set: u32, unset: u32,
-    call: u32, args: u32, id: u32, result: u32, unresult: u32, think: u32, unthink: u32,
+    call: u32, args: u32, id: u32, result: u32, unresult: u32, think: u32, unthink: u32, seen: u32,
 }
 impl Marks {
     fn new(t: &Tok) -> Marks {
@@ -21,7 +24,7 @@ impl Marks {
             bos: m("<s>"), eos: m("</s>"), inst: m("[INST]"), uninst: m("[/INST]"), system: m("[SYSTEM_PROMPT]"), unsystem: m("[/SYSTEM_PROMPT]"),
             tools: m("[AVAILABLE_TOOLS]"), untools: m("[/AVAILABLE_TOOLS]"), set: m("[MODEL_SETTINGS]"), unset: m("[/MODEL_SETTINGS]"),
             call: m("[TOOL_CALLS]"), args: m("[ARGS]"), id: m("[CALL_ID]"), result: m("[TOOL_RESULTS]"), unresult: m("[/TOOL_RESULTS]"),
-            think: m("[THINK]"), unthink: m("[/THINK]"),
+            think: m("[THINK]"), unthink: m("[/THINK]"), seen: m("[IMG_END]"),
         }
     }
 }
@@ -35,14 +38,24 @@ pub fn drafter(path: &str) -> Option<String> {
     f.exists().then(|| f.to_str().unwrap().to_string())
 }
 /// The prompt, up to where the reply begins.
-fn prompt(t: &Tok, k: &Marks, q: &Req) -> Vec<u32> {
+/// `pics`: each picture's first token id, and its count.
+fn prompt(t: &Tok, k: &Marks, q: &Req, pics: &[(u32, usize)]) -> Vec<u32> {
+    let mut pics = pics.iter();
     let role = |m: &J| match m.get("role").str().unwrap_or("user") { "developer" => "system", "tool" => "tool", "system" => "system", "assistant" => "assistant", _ => "user" };
     let mut w = W { t, out: vec![k.bos], text: String::new() };
     // a message's texts; `some`: whether text stands before them in the same turn
-    let say = |w: &mut W, m: &J, some: &mut bool| {
+    let mut say = |w: &mut W, m: &J, some: &mut bool| {
         let mut sep = if *some { "\n\n" } else { "" };
         match m.get("content") {
-            J::Arr(a) => for x in a.iter().filter_map(|p| p.get("text").str()).filter(|x| !x.is_empty()) { w.s(sep).s(x); sep = ""; *some = true; },
+            J::Arr(a) => for p in a {
+                if chat::picture(m, p).is_some() {
+                    let &(id, n) = pics.next().unwrap();
+                    w.flush();
+                    w.out.extend(id..id + n as u32);
+                    w.m(k.seen);
+                    (sep, *some) = ("", false);
+                } else if let Some(x) = p.get("text").str().filter(|x| !x.is_empty()) { w.s(sep).s(x); sep = ""; *some = true; }
+            },
             c => if let Some(x) = c.str().filter(|x| !x.is_empty()) { w.s(sep).s(x); *some = true; },
         }
     };
@@ -107,8 +120,33 @@ fn prompt(t: &Tok, k: &Marks, q: &Req) -> Vec<u32> {
     w.flush();
     w.out
 }
-struct Runner { p: Pair, look: Look, most: usize, st: Stats, draft: bool }
+/// `pics`: the numbers of the last pictures' rows, and what tells these apart; `cells`: how many a picture may have
+struct Runner { p: Pair, look: Look, most: usize, st: Stats, draft: bool, eye: Option<Eye>, cells: usize, pics: Vec<(u32, u64)>, seen: u32 }
+/// pictures kept from earlier requests
+const PICS: usize = 8;
 impl Runner {
+    /// The token ids of these pictures' rows, the first of each and how many; reads those it does not know.
+    fn see(&mut self, v: Vec<Pixmap>) -> Vec<(u32, usize)> {
+        let now = v.len();
+        let ids: Vec<(u32, usize)> = v.into_iter().map(|p| {
+            let (to, mut h) = (eye::fit(p.w, p.h, self.cells), std::hash::DefaultHasher::new());
+            (p.w, p.h, &p.rgb).hash(&mut h);
+            let (n, of) = (eye::rows(to), h.finish());
+            let id = self.pics.iter().find(|x| x.1 == of).map(|x| x.0).unwrap_or_else(|| {
+                self.seen = (self.seen + 1) % ((u32::MAX - PIC) / CELLS);
+                self.p.see(self.eye.as_ref().unwrap(), self.seen, &p, to);
+                self.pics.push((self.seen, of));
+                self.seen
+            });
+            (PIC + id * CELLS, n)
+        }).collect();
+        // (the oldest go, but none of this request's)
+        while self.pics.len() > PICS.max(now) {
+            let Some(i) = self.pics.iter().position(|x| !ids.iter().any(|i: &(u32, usize)| i.0 == PIC + x.0 * CELLS)) else { break };
+            self.p.forget(self.pics.remove(i).0);
+        }
+        ids
+    }
     fn row(&self, r: usize) -> &[f32] { unsafe { std::slice::from_raw_parts(self.p.logits().at(r * VOCAB), VOCAB) } }
     /// Reads what is new of the prompt; how much was there already. The state before its last token is kept.
     fn prompt(&mut self, t: &[u32], mut go: impl FnMut(usize) -> bool) -> Option<usize> {
@@ -164,15 +202,18 @@ pub fn serve(path: &str, ctx: usize, port: u16) {
     let tk = std::thread::spawn(move || Tok::new(&crate::gguf::Gguf::open(Path::new(&f))));
     let line = pair::reach(&to);
     let next = drafter(path);
+    let file = crate::eye_file(Path::new(path));
+    let most = if file.is_some() { num("most", 1024).clamp(64, eye::MOST) } else { 0 };
     let md: &'static Model = Box::leak(Box::new(Model::load(Path::new(path), num("ram", 0) * 1_000_000_000, 0, true, next.as_deref().map(Path::new))));
     let tk = tk.join().unwrap();
     let k = Marks::new(&tk);
     let _ = serve::ABOUT.set(serve::NANO);
     let p = Pair::call(md, path, line, ctx, num("pt", threads()));
     // (last: the launcher takes the open port for a loaded model)
-    let rx = serve::listen(ctx, port, 0);
-    let mut r = Runner { p, look: Look::new(&[]), most: num("draft", 3).min(DRAFT - 1), st: Stats::default(), draft: next.is_some() };
-    println!("ready: http://127.0.0.1:{port} (chat page; API under /v1), context {ctx}, drafts {}", if r.draft { "on" } else { "off (no mtp- file beside the model)" });
+    let eye = file.and_then(|f| Eye::open(&f).map_err(|e| eprintln!("no pictures: {e}")).ok());
+    let rx = serve::listen(ctx, port, if eye.is_some() { most } else { 0 });
+    let mut r = Runner { p, look: Look::new(&[]), most: num("draft", 3).min(DRAFT - 1), st: Stats::default(), draft: next.is_some(), eye, cells: most.max(1), pics: vec![], seen: 0 };
+    println!("ready: http://127.0.0.1:{port} (chat page; API under /v1), context {ctx}, drafts {}, pictures {}", if r.draft { "on" } else { "off (no mtp- file beside the model)" }, if r.eye.is_some() { "on" } else { "off" });
     while let Ok(q) = rx.recv() {
         reply(&mut r, &tk, &k, q);
         r.p.save();
@@ -180,9 +221,17 @@ pub fn serve(path: &str, ctx: usize, port: u16) {
 }
 #[derive(PartialEq)]
 enum At { Text, Think, Name(String), Id(String), Args(bool) }
-fn reply(r: &mut Runner, tk: &Tok, k: &Marks, q: Req) {
+fn reply(r: &mut Runner, tk: &Tok, k: &Marks, mut q: Req) {
     let t = Instant::now();
-    let mut p = chat::again(tk, &r.p.hist, prompt(tk, k, &q));
+    let v = std::mem::take(&mut q.pics);
+    let (np, size) = (v.len(), v.iter().map(|p| eye::rows(eye::fit(p.w, p.h, r.cells))).sum::<usize>());
+    if size + 8 > r.p.cap {
+        let _ = q.out.send(Ev::Fail(format!("the pictures have {size} tokens; the context holds {}", r.p.cap)));
+        return;
+    }
+    let pics = r.see(v);
+    if np > 0 { println!("{np} pictures of {size} tokens in {:.2} s", t.elapsed().as_secs_f64()); }
+    let mut p = chat::again(tk, &r.p.hist, prompt(tk, k, &q, &pics));
     if q.effort == "off" && q.tools.is_empty() { p.extend([k.think, k.unthink]); }
     let (n, cap) = (p.len(), r.p.cap);
     if n + 8 > cap {
