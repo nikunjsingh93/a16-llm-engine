@@ -680,7 +680,7 @@ pub fn forward(pool: &Pool, nt: usize, md: &Model, st: &mut State, b: &Buf, toks
 fn last(b: &Buf, n: usize) -> [&[f32]; S] { std::array::from_fn(|s| unsafe { &*b.x.sl((s * MOST + n - 1) * D, D) }) }
 
 /// a16 nano <gguf> tokens=<int32 file> [n=] [step=1..256] [dump=<f32 file> from=] [gen=] [out=<int32 file>] [ram=GB] [card=layers, 0 for none] [pt=threads] [draft=tokens guessed at a time] [next=<gguf of the draft layer>] (both two computers only) [lout=<f32 file>]
-/// [routes=<file>] [peer=<address>:<port> of a computer that runs `a16 nano-help`] [image=<file> mmproj=<gguf>, with peer=]
+/// [routes=<file>] [peer=<address>:<port> of a computer that runs `a16 nano-help`] [image=<file> mmproj=<gguf>, with peer=] [ctx=<room for so many tokens>] [state=save or load, with peer=: PROJECT.md]
 pub fn cli(path: &str, tk: Vec<u32>, arg: impl Fn(&str) -> Option<String>) {
     use std::io::Write;
     let num = |k: &str, d: usize| arg(k).map_or(d, |s| s.parse().unwrap_or_else(|_| panic!("{k}: not a number")));
@@ -693,7 +693,7 @@ pub fn cli(path: &str, tk: Vec<u32>, arg: impl Fn(&str) -> Option<String>) {
     let md: &'static Model = Box::leak(Box::new(Model::load(Path::new(path), ram, if to.is_some() { 0 } else { num("card", L) }, to.is_some(), arg("next").as_deref().map(Path::new))));
     println!("loaded in {:.1} s", t.elapsed().as_secs_f64());
     let (step, gen_n, from) = (num("step", MOST).clamp(1, MOST), num("gen", 0), num("from", 0));
-    let cap = tk.len() + gen_n + 1;
+    let cap = (tk.len() + gen_n + 1).max(num("ctx", 0));
     enum E { One(Pool, State, Buf), Two(Box<pair::Pair>) }
     let mut e = match line { Some(a) => E::Two(Box::new(pair::Pair::call(md, path, a, cap, nt))), None => E::One(Pool::new(nt), State::new(cap), Buf::new(md, cap, nt)) };
     let logits = match &e { E::One(_, _, b) => b.logits, E::Two(p) => p.logits() };
@@ -724,6 +724,10 @@ pub fn cli(path: &str, tk: Vec<u32>, arg: impl Fn(&str) -> Option<String>) {
         let q = crate::image::decode(&std::fs::read(f).unwrap()).unwrap();
         p.see(&eye::Eye::open(Path::new(&m)).unwrap(), 0, &q, eye::fit(q.w, q.h, num("most", 1024)));
     }
+    // (state=load, state=save: the tokens' state from A16_STATE instead of reading them, or into it. For tests.)
+    let mut skip = 0;
+    if let (E::Two(p), Some("load")) = (&mut e, arg("state").as_deref()) { p.stow(false); skip = p.pos; println!("{skip} tokens from the file"); }
+    let tk = &tk[skip..];
     let (t, was) = (std::time::Instant::now(), now(&e));
     let mut end = 0;
     for (i, c) in tk.chunks(step).enumerate() {
@@ -734,6 +738,7 @@ pub fn cli(path: &str, tk: Vec<u32>, arg: impl Fn(&str) -> Option<String>) {
         end = rows.len().saturating_sub(1);
     }
     tell("reading", tk.len(), t, &mut e, was);
+    if let (E::Two(p), Some("save")) = (&mut e, arg("state").as_deref()) { p.stow(true); }
     let best = |r: usize| unsafe { let v = logits.sl(r * VOCAB, VOCAB); (0..VOCAB).max_by(|&a, &b| v[a].total_cmp(&v[b]).then(b.cmp(&a))).unwrap() as u32 };
     let mut o = vec![best(end)];
     println!("next: {}", o[0]);

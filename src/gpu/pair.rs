@@ -40,6 +40,12 @@ const LR: usize = 4;
 const PICK: usize = 16;
 const INDEX: usize = 128 * 4;
 const KEYS: usize = HD * 4 + INDEX;
+/// How many positions have their keys and values on the card at most. (With the shelf the later ones cost little, and the card has
+/// more use for experts.)
+const CLOSE: usize = 12288;
+/// The shelf: places a layer has, and after how many turns (one for each layer and pass) a place counts as not read lately.
+const SHELF: usize = 4096;
+const OLD: usize = 128;
 /// how many experts a card keeps when the longest context is full
 const LEFT: usize = 32;
 
@@ -509,7 +515,9 @@ struct Rd { w: u64, norm: u64 }
 struct PRec { p: W, out: W, conv: u64, dt: u64, a: u64, norm: u64, s: u64, past: u64, snap: u64, kept: P<u8> }
 struct PAtt { p: W, out: W, iq: W, kn: [u64; 2], qn: [u64; 2], proj: u64, k: u64, v: u64, ik: u64,
     /// the same for the positions from Pair::near on: keys and values in this computer's memory
-    k2: u64, v2: u64, ik2: u64 }
+    k2: u64, v2: u64, ik2: u64,
+    /// the shelf (nano.cu): its places, where the later positions stand on it, whose the places are
+    shelf: u64, wh: u64, own: u64 }
 struct PMoe { read: Rd, router: u64, down: W, up: W }
 struct PFfn { read: Rd, write: u64, up: W, down: W, moe: Option<PMoe> }
 /// the draft layer: the product before it, what the token and the last output are normed by, and what follows
@@ -530,6 +538,10 @@ pub struct Pair {
     step: usize, share: [usize; 2],
     /// how many positions have their keys and values on the card; from there on, the bytes a position takes on the card and beside it
     near: usize, thin: usize, off: usize,
+    /// for the shelf: which positions a pass wants, what to bring, and how many times it was asked
+    want: u64, list: u64, turn: usize,
+    /// a long pass has all layers' places together: their number, where the positions stand; since then the layers' own are void
+    most: usize, wide: u64, void: bool, shelf: u64,
     /// where the kept states stand
     held: [usize; PLACES],
     /// the pictures' rows, by the numbers in their tokens' ids
@@ -575,7 +587,7 @@ impl Pair {
                 Tok::A(r) => {
                     let p = [(n("attn_q"), me * GA, me * GA + GA), (n("attn_k"), 0, HD), (n("attn_v"), 0, HD), (n("indexer.attn_k"), 0, 128)];
                     att = Some(PAtt { p: put(&ro, g, &p, (0, usize::MAX), stage), out: w("attn_output"), iq: w("indexer.attn_q_b"), kn: [ro.put(&r.kn[0]), ro.put(&r.kn[1])], qn: [ro.put(&r.qn[0]), ro.put(&r.qn[1])],
-                        proj: ro.put(&r.proj), k: 0, v: 0, ik: 0, k2: 0, v2: 0, ik2: 0 });
+                        proj: ro.put(&r.proj), k: 0, v: 0, ik: 0, k2: 0, v2: 0, ik2: 0, shelf: 0, wh: 0, own: 0 });
                 }
             }
             let ffn = l.ffn.as_ref().map(|f| {
@@ -610,7 +622,7 @@ impl Pair {
         // (the experts' sums go right where they are sent from; for fewer tokens they are moved)
         let team = Team::start(md, b, b.acc, nt);
         let p = Pair {
-            cu, me, md, b, team, link, dir: Dir::new(room, [0; 2]), work: Work::default(), hot: Hot::new(cu, md, 0, &ro), jobs: vec![], carded: false, used: vec![], all: vec![], first: 0, l, next, hh: f(m * D), h0: 0, hist: vec![], fed: 0, head: read(&md.head), out, cap, pos: 0, held: [0; PLACES], step: 0, share: [0; 2], near: 0, thin: 0, off: 0, pics: vec![],
+            cu, me, md, b, team, link, dir: Dir::new(room, [0; 2]), work: Work::default(), hot: Hot::new(cu, md, 0, &ro), jobs: vec![], carded: false, used: vec![], all: vec![], first: 0, l, next, hh: f(m * D), h0: 0, hist: vec![], fed: 0, head: read(&md.head), out, cap, pos: 0, held: [0; PLACES], step: 0, share: [0; 2], near: 0, thin: 0, off: 0, want: 0, list: 0, turn: SHELF, most: 0, wide: 0, void: false, shelf: 0, pics: vec![],
             x: f(m * S * D), q: f(m * D / 2), qs: f(m * D / 16), o: f(m * D), big: f(m * YS), qk: f(m * HS * 4 * 128), v: f(m * HS * R * 64), ab: f(m * HS * 4), mid: f(m * FF / 2), mq: f(m * FF / 4), ms: f(m * FF / 32),
             u: f(m * D), ub: f(m * D), u2: f(m * D), lg: f(m * NE), la: f(m * LAT), iq: f(m * IX), hw: f(m * 4), f: f(PICK * cap), sel: f(m * TOP), w: f(m * TOP * 8), m: f(m * 64), po: f(m * 64 * HD), ps: f(m * 64), lo: f(LR * VOCAB / 2),
             hx: P(cu.host(m * S * D)), ha: P(cu.host(m * GA / 32 * 36)), hb: P(cu.host(m * GA / 32 * 36)), fa, fb: P(cu.host(m * (D * 4 + LAT * 8))), hq: P(cu.host(m * LAT)), hs: P(cu.host(m * LAT / 32)), hl: P(cu.host(LR * VOCAB / 2)),
@@ -626,22 +638,35 @@ impl Pair {
         (p.step, p.thin, p.off) = (n * KEYS * times, n * INDEX * times, n * (KEYS - INDEX));
         let share = ((ro.end - ro.at.get()) as usize).saturating_sub(16 << 20) / 4096 * 4096;
         let v = ints(&mut p.link, &[(share / 4096) as u32], 1)[0] as usize * 4096;
-        p.share = if me == 0 { [share, v] } else { [v, share] };
         // Each token looks at the index keys of all positions, but only at TOP keys and values: when a context is too long for the
         // card, the later positions have these in the computer's memory, instead of experts. (The same on both computers.)
-        let (all, least) = (cap + DRAFT, share.min(v).saturating_sub(LEFT * SPOT));
-        if all * p.thin > least { eprintln!("ctx={cap} does not fit on the cards: at most {}", (least / p.thin).saturating_sub(DRAFT)); std::process::exit(1) }
-        p.near = ((least - all * p.thin) / (p.step - p.thin)).min(test("A16_NEAR").unwrap_or(NONE)).min(all);
-        let beside = (all - p.near) * p.off;
+        let all = cap + DRAFT;
+        let near = |gone: usize| {
+            let least = share.min(v).saturating_sub(LEFT * SPOT + gone);
+            if all * p.thin > least { eprintln!("ctx={cap} does not fit on the cards: at most {}", (least / p.thin).saturating_sub(DRAFT)); std::process::exit(1) }
+            ((least - all * p.thin) / (p.step - p.thin)).min(test("A16_NEAR").unwrap_or(CLOSE)).min(all)
+        };
+        // (then the card has the shelf too)
+        let each = [SHELF * 1024, all * 4, (SHELF * 2 + 1) * 4].map(|n| n.next_multiple_of(4096));
+        let gone = if near(0) < all { n * (each.iter().sum::<usize>() + each[2]) + 2 * each[1] } else { 0 };
+        let near = near(gone);
+        let (share, v) = (share - gone, v - gone);
+        p.near = near;
+        p.share = if me == 0 { [share, v] } else { [v, share] };
+        let beside = (all - near) * p.off;
         for r in &mut room { *r = r.saturating_sub(beside.div_ceil(2 * PIECE)); }
         let (at, far) = (ro.alloc(share), if beside > 0 { cu.host::<u8>(beside) as u64 } else { 0 });
-        if beside > 0 { println!("a context past {} tokens has {:.2} GB in this computer's memory", p.near, beside as f64 / 1e9); }
-        let (near, step) = (p.near, p.step);
+        if beside > 0 { println!("a context past {near} tokens has {:.2} GB in this computer's memory", beside as f64 / 1e9); }
+        if gone > 0 { (p.most, p.want, p.list, p.wide) = (n * SHELF, ro.alloc(each[1]), ro.alloc(n * each[2]), ro.alloc(each[1])); }
+        if gone > 0 { p.shelf = ro.alloc(n * each[0]); }
+        let (step, shelf) = (p.step, p.shelf);
         let next = p.next.as_mut().map(|x| &mut x.l);
         for (i, r) in p.l.iter_mut().chain(next).filter_map(|l| l.att.as_mut()).enumerate() {
             r.k = at + (i * KEYS) as u64; r.v = r.k + HD as u64 * 2; r.ik = r.v + HD as u64 * 2;
             r.k2 = far + (i * (KEYS - INDEX)) as u64; r.v2 = r.k2 + HD as u64 * 2; r.ik2 = at + (near * step + i * INDEX) as u64;
+            if gone > 0 { (r.shelf, r.wh, r.own) = (shelf + (i * each[0]) as u64, ro.alloc(each[1]), ro.alloc(each[2])); }
         }
+        p.clear();
         p.hot = Hot::new(cu, md, at + share as u64, &ro);
         let card = p.open(0);
         p.dir = Dir::new(room, card);
@@ -660,6 +685,17 @@ impl Pair {
         p.all = all;
         println!("{}: half of the model; experts: room for {} + {} on the card here, {} + {} there", cu.name, room[me], card[me], room[1 - me], card[1 - me]);
         p
+    }
+    /// Nothing is on the shelf.
+    fn clear(&mut self) {
+        self.void = false;
+        if self.want == 0 { return; }
+        self.cu.sync();
+        for r in self.l.iter().chain(self.next.iter().map(|x| &x.l)).filter_map(|l| l.att.as_ref()) {
+            self.cu.set(r.wh, 255, (self.cap + DRAFT) * 4);
+            self.cu.set(r.own, 255, SHELF * 4);
+            self.cu.zero(r.own + SHELF as u64 * 4, SHELF * 4 + 4);
+        }
     }
     fn product(&self, w: &W, q: u64, s: u64, o: u64, ys: usize, n: usize) { super::card::product(self.cu, w, q, s, o, ys, n); }
     fn read(&self, r: &Rd, o: u64, n: usize) { self.cu.go("nread", n, 1, 96, &[self.x, r.w, r.norm, o, self.q, self.qs]); }
@@ -702,6 +738,50 @@ impl Pair {
         self.hist.truncate(self.pos);
         self.fed = self.fed.min(self.pos);
     }
+    /// For tests: writes all that the tokens so far left behind to the file A16_STATE names, or reads it back. (How many positions
+    /// have their keys and values on the card may differ.)
+    fn state(&mut self, save: bool) {
+        use std::io::{Read, Write};
+        let cu = self.cu;
+        cu.sync();
+        let p = std::env::var("A16_STATE").expect("A16_STATE");
+        let mut f = if save { std::fs::File::create(p) } else { std::fs::File::open(p) }.unwrap();
+        let mut io = |at: u64, n: usize| { let mut v = vec![0u8; n]; if save { cu.down(&mut v, at); f.write_all(&v).unwrap(); } else { f.read_exact(&mut v).unwrap(); cu.up(at, &v); } };
+        for r in self.l.iter().filter_map(|l| l.rec.as_ref()) { io(r.s, STATE); io(r.past, 8 * CS * 4); }
+        io(self.hh, MOST * D * 4);
+        let mut b = [0u8; 12];
+        if save { for (b, x) in b.chunks_exact_mut(4).zip([self.pos, self.fed, self.h0]) { b.copy_from_slice(&(x as u32).to_le_bytes()); } f.write_all(&b).unwrap(); }
+        else { f.read_exact(&mut b).unwrap(); let v: Vec<usize> = b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap()) as usize).collect(); (self.pos, self.fed, self.h0) = (v[0], v[1], v[2]); }
+        let mut h: Vec<u8> = self.hist.iter().flat_map(|x| x.to_le_bytes()).collect();
+        h.resize(self.pos * 4, 0);
+        if save { f.write_all(&h).unwrap(); } else { f.read_exact(&mut h).unwrap(); self.hist = h.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect(); }
+        let r = self.l.iter().find_map(|l| l.att.as_ref()).unwrap();
+        let (step, n) = (self.step, self.step / KEYS);
+        // 256 positions at a time, each with all layers' keys, values and index keys
+        for a in (0..self.pos).step_by(256) {
+            let z = (a + 256).min(self.pos);
+            let mut v = vec![0u8; (z - a) * step];
+            let c = self.near.clamp(a, z);
+            let mut ix = vec![0u8; (z - c) * self.thin];
+            let far = |p: usize, i: usize| (r.k2 + ((p - self.near) * self.off + i * (KEYS - INDEX)) as u64) as *mut u8;
+            if save {
+                if c > a { cu.down(&mut v[..(c - a) * step], r.k + (a * step) as u64); }
+                if z > c { cu.down(&mut ix, r.ik2 + ((c - self.near) * self.thin) as u64); }
+            } else { f.read_exact(&mut v).unwrap(); }
+            for p in c..z { for i in 0..n {
+                let (o, x) = ((p - a) * step + i * KEYS, (p - c) * self.thin + i * INDEX);
+                let (kv, ik) = v[o..o + KEYS].split_at_mut(KEYS - INDEX);
+                unsafe { if save { std::ptr::copy_nonoverlapping(far(p, i), kv.as_mut_ptr(), kv.len()); ik.copy_from_slice(&ix[x..x + INDEX]); }
+                else { std::ptr::copy_nonoverlapping(kv.as_ptr(), far(p, i), kv.len()); ix[x..x + INDEX].copy_from_slice(ik); } }
+            } }
+            if save { f.write_all(&v).unwrap(); } else {
+                if c > a { cu.up(r.k + (a * step) as u64, &v[..(c - a) * step]); }
+                if z > c { cu.up(r.ik2 + ((c - self.near) * self.thin) as u64, &ix); }
+            }
+        }
+        self.clear();
+    }
+    pub fn stow(&mut self, save: bool) { ints(&mut self.link, &[10, save as u32, 0], 0); self.state(save); ints(&mut self.link, &[0], 1); }
     pub fn reset(&mut self) {
         self.cu.sync();
         for r in self.l.iter().filter_map(|l| l.rec.as_ref()) { self.cu.zero(r.s, STATE); self.cu.zero(r.past, 8 * CS * 4); }
@@ -713,6 +793,7 @@ impl Pair {
         let (cu, n, base, b, md) = (self.cu, toks.len(), self.pos, self.b, self.md);
         assert!(n > 0 && n <= MOST && base + n <= self.cap);
         self.t = Instant::now();
+        if self.void && n < DRAFT { self.clear(); }
         self.settle(n);
         self.feed(Some(toks[0]));
         for (t, &k) in toks.iter().enumerate() { unsafe {
@@ -781,19 +862,36 @@ impl Pair {
         } else {
             let r = c.att.as_ref().unwrap();
             self.product(&r.p, self.q, self.qs, self.big, YA, n);
-            cu.go("nkv", n, 1, 256, &[self.big, r.kn[0], r.kn[1], r.k, r.v, r.ik, base as u64, self.step as u64, self.near as u64, r.k2, r.v2, r.ik2, self.off as u64, self.thin as u64]);
+            cu.go("nkv", n, 1, 256, &[self.big, r.kn[0], r.kn[1], r.k, r.v, r.ik, base as u64, self.step as u64, self.near as u64, r.k2, r.v2, r.ik2, self.off as u64, self.thin as u64, r.wh]);
+            let (mut wh, mut shelf) = (r.wh, r.shelf);
             if base + n > TOP {
+                let few = n < DRAFT;
+                // (each block takes a stretch of the positions)
+                let len = if few { 32 } else { (base + n).div_ceil(64).next_multiple_of(128) };
                 cu.go("nln", n, 1, 96, &[self.o, r.qn[0], r.qn[1], r.proj, self.q, self.qs, self.hw]);
                 self.product(&r.iq, self.q, self.qs, self.iq, IX, n);
                 for t in (0..n).step_by(PICK) {
                     let (k, base) = (PICK.min(n - t), base + t);
-                    cu.go("nscore", (base + k).div_ceil(32), k.div_ceil(8), 256, &[self.iq + (t * IX * 4) as u64, self.hw + (t * 16) as u64, r.ik, self.f, self.cap as u64, base as u64, k as u64, self.step as u64, self.near as u64, r.ik2, self.thin as u64]);
-                    cu.go("npick", k, 1, 256, &[self.f, self.sel + (t * TOP * 4) as u64, self.cap as u64, base as u64]);
+                    cu.go(if few { "nscore_8" } else { "nscore_16" }, (base + k).div_ceil(len), 1, 256, &[self.iq + (t * IX * 4) as u64, self.hw + (t * 16) as u64, r.ik, self.f, self.cap as u64, base as u64, k as u64, self.step as u64, self.near as u64, r.ik2, self.thin as u64, len as u64]);
+                    cu.go(if few { "npick_8" } else { "npick_16" }, k, 1, if few { 1024 } else { 256 }, &[self.f, self.sel + (t * TOP * 4) as u64, self.cap as u64, base as u64]);
+                }
+                if base + n > self.near && self.want != 0 {
+                    self.turn += 1;
+                    let (np, turn) = (base + n - self.near, self.turn as u64);
+                    cu.go("nwant", n, 1, 256, &[self.sel, self.want, base as u64, self.near as u64, turn]);
+                    let most = if few { SHELF } else { self.most };
+                    if few {
+                        cu.go("nshelf", 1, 1, 256, &[self.want, r.wh, r.own, self.list, np as u64, turn, OLD as u64]);
+                    } else {
+                        (wh, shelf, self.void) = (self.wide, self.shelf, true);
+                        cu.go("nshelves", 1, 1, 256, &[self.want, wh, self.list, np as u64, turn, most as u64]);
+                    }
+                    cu.go("nbring", np.min(n * TOP).min(most).div_ceil(32), 1, 256, &[self.list, r.k2, shelf, self.off as u64, most as u64]);
                 }
             }
             let parts = (base + n).min(TOP).div_ceil(256);
-            cu.go("nkeys", n, parts, 256, &[self.big, r.k, self.sel, self.w, self.m, base as u64, self.step as u64, self.near as u64, r.k2, self.off as u64]);
-            cu.go("nvals", n, parts, 256, &[r.v, self.sel, self.w, self.m, self.po, self.ps, base as u64, self.step as u64, self.near as u64, r.v2, self.off as u64]);
+            cu.go("nkeys", n, parts, 256, &[self.big, r.k, self.sel, self.w, self.m, base as u64, self.step as u64, self.near as u64, r.k2, self.off as u64, wh, shelf]);
+            cu.go("nvals", n, parts, 256, &[r.v, self.sel, self.w, self.m, self.po, self.ps, base as u64, self.step as u64, self.near as u64, r.v2, self.off as u64, wh, shelf]);
             cu.go("nato", n, NH / 2, 256, &[self.po, self.ps, self.mq, self.ms, base as u64]);
             (&r.out, GA)
         };
@@ -885,7 +983,7 @@ impl Pair {
         self.read(&x.l.read, 0, n);
         let r = x.l.att.as_ref().unwrap();
         self.product(&r.p, self.q, self.qs, self.big, YA, n);
-        cu.go("nkv", n, 1, 256, &[self.big, r.kn[0], r.kn[1], r.k, r.v, r.ik, base as u64, self.step as u64, self.near as u64, r.k2, r.v2, r.ik2, self.off as u64, self.thin as u64]);
+        cu.go("nkv", n, 1, 256, &[self.big, r.kn[0], r.kn[1], r.k, r.v, r.ik, base as u64, self.step as u64, self.near as u64, r.k2, r.v2, r.ik2, self.off as u64, self.thin as u64, r.wh]);
         cu.sync();
         self.next = Some(x);
         self.fed = to;
@@ -893,6 +991,7 @@ impl Pair {
     /// Guesses at most m tokens after `last`, which follows the tokens read so far.
     fn guess(&mut self, last: u32, m: usize) -> Vec<u32> {
         self.t = Instant::now();
+        if self.void { self.clear(); }
         let (cu, md, from) = (self.cu, self.md, self.fed);
         self.feed(Some(last));
         let n = self.pos - from;
@@ -1031,7 +1130,7 @@ fn ours(k: usize) -> f64 { 0.00007 + 0.00005 * k as f64 }
 /// The file beside the model with how much each expert was used: an f32 each.
 static KEPT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 fn uses() -> std::path::PathBuf { std::env::var("A16_USES").map(Into::into).unwrap_or_else(|_| KEPT.get().unwrap().clone()) }
-const HELLO: u32 = 0x4e414e32;
+const HELLO: u32 = 0x4e414e34;
 fn ints(l: &mut Link, out: &[u32], n: usize) -> Vec<u32> {
     let o: Vec<u8> = out.iter().flat_map(|x| x.to_le_bytes()).collect();
     let mut i = vec![0u8; n * 4];
@@ -1146,6 +1245,7 @@ pub fn help(path: &str, at: &str, ram: usize, nt: usize, next: Option<&str>) {
                 p.pics.push((h[1], v));
             }
             9 => p.pics.retain(|p| p.0 != h[1]),
+            10 => { p.state(h[1] == 1); ints(&mut p.link, &[0], 1); }
             6 => p.hold(h[1] as usize),
             7 => p.back_to(h[1] as usize),
             5 => { p.guess(h[1], h[2] as usize); }

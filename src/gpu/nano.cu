@@ -197,10 +197,14 @@ G void njoin(const int *R_ mine, const float *R_ ms, const int *R_ other, const 
 // their keys and values in the computer's memory (at K2 and V2, `sh2` bytes apart), and on the card only the index key (IK2, `si`).
 #define POS(T, p, i) ((T *)((size_t)(p) + (size_t)(i) * st))
 #define FAR(T, p, i, p2, s2) ((i) < lim ? POS(T, p, i) : (T *)((size_t)(p2) + (size_t)((i) - lim) * s2))
-enum { YA = 8 * HD + 2 * HD + 128 };
-G void nkv(const float *R_ big, const float *R_ kw, const float *R_ kb, u16 *R_ K, u16 *R_ V, float *R_ IK, int pos0, int st, int lim, u16 *R_ K2, u16 *R_ V2, float *R_ IK2, int sh2, int si) {
+// Of the positions from `lim` on, those chosen lately also have key and value on the card's shelf, SHELF places of 1 KB for each
+// layer: wh[i - lim] says in which place, or -1. (Only of positions that were chosen: while there are few, all are read.)
+enum { YA = 8 * HD + 2 * HD + 128, SHELF = 4096 };
+#define NEAR(T, p, i, p2, s2, o) (np > TOP && (i) >= lim && wh[(i) - lim] >= 0 ? (T *)(shelf + (size_t)wh[(i) - lim] * 1024 + (o)) : FAR(T, p, i, p2, s2))
+G void nkv(const float *R_ big, const float *R_ kw, const float *R_ kb, u16 *R_ K, u16 *R_ V, float *R_ IK, int pos0, int st, int lim, u16 *R_ K2, u16 *R_ V2, float *R_ IK2, int sh2, int si, int *R_ wh) {
     __shared__ float sh[8][1];
     const int t = blockIdx.x, id = threadIdx.x; const int p = pos0 + t; const float *b = big + (size_t)t * YA + 8 * HD;
+    if (id == 0 && p >= lim) wh[p - lim] = -1;
     FAR(u16, K, p, K2, sh2)[id] = tohalf(b[id]); FAR(u16, V, p, V2, sh2)[id] = tohalf(b[HD + id]);
     const bool on = id < 128; const float x = on ? b[2 * HD + id] : 0; float m[1] = {x};
     sum<1, 8>(m, sh);
@@ -223,50 +227,169 @@ G void nln(const float *R_ x, const float *R_ w, const float *R_ b, const float 
     put(v, q + (size_t)t * (D / 4) + id * 8, qs + t * (D / 32) + id);
 }
 // F[token][position]: over the 4 heads, the sum of the positive products times the head's weight, as an unsigned number of the
-// same order. A block has 8 tokens and 32 positions.
-G void nscore(const float4 *R_ iq, const float *R_ hw, const float4 *R_ IK, unsigned *R_ F, int fs, int pos0, int n, int st, int lim, const float4 *R_ IK2, int si) {
-    __shared__ float4 P[32][32], Q[8][128];
-    const int id = threadIdx.x, p0 = blockIdx.x * 32, t0 = blockIdx.y * 8, p = p0 + id % 32, t = t0 + id / 32;
-    FOR(i, 4) { const int j = i * 256 + id; if (p0 + j / 32 < pos0 + n) P[j / 32][j % 32] = FAR(const float4, IK, p0 + j / 32, IK2, si)[j % 32]; if (t0 + j / 128 < n) Q[j / 128][j % 128] = iq[(size_t)(t0 + j / 128) * 128 + j % 128]; }
-    __syncthreads();
-    if (t >= n || p > pos0 + t) return;
-    float a[4] = {0, 0, 0, 0}, f = 0;
-    for (int c = 0; c < 32; c++) { const float4 x = P[id % 32][c]; FOR(h, 4) { const float4 q = Q[id / 32][h * 32 + c]; a[h] += x.x * q.x + x.y * q.y + x.z * q.z + x.w * q.w; } }
-    FOR(h, 4) f += fmaxf(a[h], 0.f) * hw[t * 4 + h];
-    const unsigned b = __float_as_int(f + 0.f); F[(size_t)t * fs + p] = b >> 31 ? ~b : b | 0x80000000u;
-}
-// the TOP best positions of each token, in order; of equal ones the first
-G void npick(const unsigned *R_ F, int *R_ sel, int fs, int pos0) {
-    __shared__ unsigned h[256]; __shared__ int gt[256], eq[256];
-    const int t = blockIdx.x, id = threadIdx.x, np = pos0 + t + 1; const unsigned *f = F + (size_t)t * fs;
-    if (np <= TOP) return;
-    unsigned pre = 0; int need = TOP;
-    for (int sh = 24; sh >= 0; sh -= 8) {
-        h[id] = 0; __syncthreads();
-        for (int i = id; i < np; i += 256) { const unsigned k = f[i]; if (sh == 24 || k >> (sh + 8) == pre) atomicAdd(&h[k >> sh & 255], 1u); }
+// same order. A block has T tokens and goes over `len` positions, P at a time. A thread takes one token and A positions: what
+// takes the time is reading the shared memory, and the more a thread does with what it has read, the less of that there is.
+template <int T, int P, int A> DV void scores(const float4 *R_ iq, const float *R_ hw, const float4 *R_ IK, unsigned *R_ F, int fs, int pos0, int n, int st, int lim, const float4 *R_ IK2, int si, int t0, int len) {
+    enum { PT = P / A, NT = T * PT };
+    __shared__ float4 x[P][32], q[T][128];
+    const int id = threadIdx.x, u = id / PT, t = t0 + u, end = min(pos0 + n, (int)(blockIdx.x + 1) * len);
+    for (int i = id; i < min(n - t0, T) * 128; i += NT) q[i / 128][i % 128] = iq[(size_t)t0 * 128 + i];
+    float w[4]; FOR(h, 4) w[h] = t < n ? hw[t * 4 + h] : 0;
+    for (int p0 = blockIdx.x * len; p0 < end; p0 += P) {
+        for (int i = id; i < P * 32; i += NT) if (p0 + i / 32 < end) x[i / 32][i % 32] = FAR(const float4, IK, p0 + i / 32, IK2, si)[i % 32];
         __syncthreads();
-        int b = 255; while (need > (int)h[b]) need -= h[b--];
-        pre = pre << 8 | b;
+        const int o = id % PT * A;
+        if (t < n && p0 + o <= pos0 + t) {
+            float a[A][4]; FOR(j, A) FOR(h, 4) a[j][h] = 0;
+            for (int c = 0; c < 32; c++) {
+                float4 y[A]; FOR(j, A) y[j] = x[o + j][c];
+                FOR(h, 4) { const float4 z = q[u][h * 32 + c]; FOR(j, A) a[j][h] += y[j].x * z.x + y[j].y * z.y + y[j].z * z.z + y[j].w * z.w; }
+            }
+            FOR(j, A) if (p0 + o + j <= pos0 + t) {
+                float f = 0; FOR(h, 4) f += fmaxf(a[j][h], 0.f) * w[h];
+                const unsigned b = __float_as_int(f + 0.f); F[(size_t)t * fs + p0 + o + j] = b >> 31 ? ~b : b | 0x80000000u;
+            }
+        }
         __syncthreads();
     }
-    const int len = (np + 255) / 256, a = min(np, id * len), z = min(np, a + len); int g = 0, e = 0;
+}
+// (for few tokens, 256 threads, and for many, 64)
+G void nscore_8(const float4 *iq, const float *hw, const float4 *IK, unsigned *F, int fs, int pos0, int n, int st, int lim, const float4 *IK2, int si, int len) { scores<8, 32, 1>(iq, hw, IK, F, fs, pos0, n, st, lim, IK2, si, blockIdx.y * 8, len); }
+G void nscore_16(const float4 *R_ iq, const float *R_ hw, const float4 *R_ IK, unsigned *R_ F, int fs, int pos0, int n, int st, int lim, const float4 *R_ IK2, int si, int len) {
+    enum { T = 16, P = 128, A = 4, B = 2, W = 8 };
+    __shared__ float4 x[P][W], q[T * 4][W];
+    const int id = threadIdx.x, o = id % (P / A) * A, u = id / (P / A) * B, end = min(pos0 + n, (int)(blockIdx.x + 1) * len);
+    float w[B][4]; FOR(k, B) FOR(h, 4) w[k][h] = u + k < n ? hw[(u + k) * 4 + h] : 0;
+    for (int p0 = blockIdx.x * len; p0 < end; p0 += P) {
+        float a[A][B][4]; FOR(j, A) FOR(k, B) FOR(h, 4) a[j][k][h] = 0;
+        for (int e = 0; e < 32; e += W) {
+            FOR(i, 4) { const int j = i * 256 + id, p = p0 + j / W; if (p < end) x[j / W][j % W] = FAR(const float4, IK, p, IK2, si)[e + j % W]; }
+            FOR(i, 2) { const int j = i * 256 + id, v = j / W; if (v / 4 < n) q[v][j % W] = iq[v * 32 + e + j % W]; }
+            __syncthreads();
+            if (u < n && p0 + o < end) for (int c = 0; c < W; c++) {
+                float4 y[A]; FOR(j, A) y[j] = x[o + j][c];
+                FOR(k, B) FOR(h, 4) { const float4 z = q[(u + k) * 4 + h][c]; FOR(j, A) a[j][k][h] += y[j].x * z.x + y[j].y * z.y + y[j].z * z.z + y[j].w * z.w; }
+            }
+            __syncthreads();
+        }
+        FOR(k, B) FOR(j, A) { const int t = u + k, p = p0 + o + j; if (t < n && p < end && p <= pos0 + t) {
+            float f = 0; FOR(h, 4) f += fmaxf(a[j][k][h], 0.f) * w[k][h];
+            const unsigned b = __float_as_int(f + 0.f); F[(size_t)t * fs + p] = b >> 31 ? ~b : b | 0x80000000u;
+        } }
+    }
+}
+// The TOP best positions of each token, in order; of equal ones the first. NT threads. Where the last one lies is counted out
+// in 1,024 bins between the smallest and the largest score, then in the bin itself, whose numbers mostly fit in `v`.
+template <int NT> DV void picks(const unsigned *R_ F, int *R_ sel, int fs, int pos0) {
+    enum { LIST = 3072 };
+    __shared__ int h[1024], c[NT]; __shared__ unsigned v[LIST]; __shared__ unsigned r[2]; __shared__ int nv;
+    const int t = blockIdx.x, id = threadIdx.x, np = pos0 + t + 1; const unsigned *f = F + (size_t)t * fs;
+    if (np <= TOP) return;
+    if (id == 0) { r[0] = ~0u; r[1] = 0; }
+    unsigned lo = ~0u, hi = 0;
+    for (int i = id; i < np; i += NT) { const unsigned k = f[i]; lo = min(lo, k); hi = max(hi, k); }
+    __syncthreads();
+    atomicMin(&r[0], lo); atomicMax(&r[1], hi); __syncthreads();
+    lo = r[0]; hi = r[1];
+    int need = TOP; bool some = false;
+    // the last one lies in lo..=hi, as number `need` from above
+    while (lo < hi) {
+        const int sh = max(0, 22 - __clz(hi - lo));
+        for (int i = id; i < 1024; i += NT) h[i] = 0;
+        __syncthreads();
+        if (some) { for (int i = id; i < nv; i += NT) if (v[i] >= lo && v[i] <= hi) atomicAdd(&h[(hi - v[i]) >> sh], 1); }
+        else for (int i = id; i < np; i += NT) { const unsigned k = f[i]; if (k >= lo && k <= hi) atomicAdd(&h[(hi - k) >> sh], 1); }
+        __syncthreads();
+        int b = 0; while (need > h[b]) need -= h[b++];
+        const int in = h[b];
+        hi -= (unsigned)b << sh; if (hi - lo >> sh) lo = hi - ((1u << sh) - 1);
+        __syncthreads();
+        if (!some && lo < hi && in <= LIST) {
+            if (id == 0) nv = 0;
+            __syncthreads();
+            for (int i = id; i < np; i += NT) { const unsigned k = f[i]; if (k >= lo && k <= hi) v[atomicAdd(&nv, 1)] = k; }
+            __syncthreads();
+            some = true;
+        }
+    }
+    const unsigned pre = lo;
+    // each thread has a stretch of positions: how many of it are better, how many alike, and so where they go
+    const int len = (np + NT - 1) / NT, a = min(np, id * len), z = min(np, a + len); int g = 0, e = 0;
     for (int i = a; i < z; i++) { g += f[i] > pre; e += f[i] == pre; }
-    gt[id] = g; eq[id] = e; __syncthreads();
-    g = e = 0; for (int i = 0; i < id; i++) { g += gt[i]; e += eq[i]; }
+    h[id] = g; c[id] = e;
+    for (int d = 1; d < NT; d *= 2) {
+        __syncthreads();
+        const int x = id >= d ? h[id - d] : 0, y = id >= d ? c[id - d] : 0;
+        __syncthreads();
+        h[id] += x; c[id] += y;
+    }
+    g = h[id] - g; e = c[id] - e;
     for (int i = a; i < z; i++) {
         if (f[i] > pre) sel[t * TOP + g++ + min(e, need)] = i;
         else if (f[i] == pre) { if (e < need) sel[t * TOP + g + e] = i; e++; }
     }
 }
+// (for few tokens, and for many)
+G void npick_8(const unsigned *F, int *sel, int fs, int pos0) { picks<1024>(F, sel, fs, pos0); }
+G void npick_16(const unsigned *F, int *sel, int fs, int pos0) { picks<256>(F, sel, fs, pos0); }
+// The shelf, before a pass's tokens read keys and values: which positions they chose (want: `turn`, a number of its own for each time) ...
+G void nwant(const int *R_ sel, int *R_ want, int pos0, int lim, int turn) {
+    const int t = blockIdx.x; if (pos0 + t + 1 <= TOP) return;
+    for (int i = threadIdx.x; i < TOP; i += 256) { const int p = sel[t * TOP + i] - lim; if (p >= 0) want[p] = turn; }
+}
+// ... places for those not there, first where nothing was read lately (own: whose a place is; when it was last read; where the search
+// goes on), and a list of what to bring: how many, the positions, the places. One block. For what finds no place wh stays -1 ...
+G void nshelf(const int *R_ want, int *R_ wh, int *R_ own, int *R_ list, int np, int turn, int old) {
+    __shared__ unsigned m[8]; __shared__ int n; int *used = own + SHELF;
+    const int id = threadIdx.x, w = id / 32, hand = own[2 * SHELF];
+    if (id == 0) n = 0;
+    __syncthreads();
+    for (int i = id; i < np; i += 256) if (want[i] == turn) { const int s = wh[i]; if (s >= 0) used[s] = turn; else { const int k = atomicAdd(&n, 1); if (k < SHELF) list[1 + k] = i; } }
+    __syncthreads();
+    const int all = min(n, (int)SHELF); int got = 0, to = hand;
+    for (int r = 0; r < 2; r++) for (int j = 0; j < SHELF && got < all; j += 256) {
+        const int s = (hand + j + id) % SHELF; const bool on = r ? used[s] != turn : turn - used[s] > old;
+        const unsigned b = __ballot_sync(~0u, on);
+        __syncthreads();
+        if (id % 32 == 0) m[w] = b;
+        __syncthreads();
+        int k = got + __popc(b & ((1u << id % 32) - 1)); FOR(i, 8) { if (i < w) k += __popc(m[i]); got += __popc(m[i]); }
+        if (on && k < all) {
+            const int p = list[1 + k], q = own[s];
+            if (q >= 0 && wh[q] == s) wh[q] = -1;
+            own[s] = p; used[s] = turn; wh[p] = s; list[1 + SHELF + k] = s;
+        }
+        if (r == 0) to = (hand + j + 256) % SHELF;
+    }
+    __syncthreads();
+    if (id == 0) { list[0] = min(got, all); own[2 * SHELF] = to; }
+}
+// ... or, in a long pass, the places of all layers one after the other (`most`), for this layer's turn only ...
+G void nshelves(const int *R_ want, int *R_ wh, int *R_ list, int np, int turn, int most) {
+    __shared__ int n; const int id = threadIdx.x;
+    if (id == 0) n = 0;
+    __syncthreads();
+    for (int i = id; i < np; i += 256) if (want[i] == turn) { const int k = atomicAdd(&n, 1); wh[i] = k < most ? k : -1; if (k < most) { list[1 + k] = i; list[1 + most + k] = k; } }
+    __syncthreads();
+    if (id == 0) list[0] = min(n, most);
+}
+// ... and brings it: 32 positions a block, a warp reads 512 bytes at once.
+G void nbring(const int *R_ list, const u16 *R_ K2, char *R_ shelf, int sh2, int most) {
+    const int id = threadIdx.x, n = list[0];
+    FOR(j, 8) {
+        const int k = blockIdx.x * 32 + j * 4 + id / 64; if (k >= n) return;
+        ((uint4 *)(shelf + (size_t)list[1 + most + k] * 1024))[id % 64] = ((const uint4 *)((size_t)K2 + (size_t)list[1 + k] * sh2))[id % 64];
+    }
+}
 // Scores of the 8 queries against a part's 256 positions, 32 a warp: the warp reads a position's 512 bytes at once. And
 // each head's largest.
-G void nkeys(const float *R_ big, const u16 *R_ K, const int *R_ sel, float *R_ W, float *R_ M, int pos0, int st, int lim, const u16 *R_ K2, int sh2) {
+G void nkeys(const float *R_ big, const u16 *R_ K, const int *R_ sel, float *R_ W, float *R_ M, int pos0, int st, int lim, const u16 *R_ K2, int sh2, const int *R_ wh, const char *R_ shelf) {
     __shared__ float sh[8][8];
     const int t = blockIdx.x, pt = blockIdx.y, id = threadIdx.x, c = id % 32, np = pos0 + t + 1, cnt = min(np, (int)TOP); const float *q = big + (size_t)t * YA; float y[8][8], m[8];
     FOR(h, 8) { m[h] = -1e30f; FOR(i, 8) y[h][i] = q[h * HD + c * 8 + i]; }
     for (int j = 0; j < 32; j++) {
         const int i = pt * PART + id / 32 * 32 + j; if (i >= cnt) break;
-        const int p = np > TOP ? sel[t * TOP + i] : i; const uint4 k = FAR(const uint4, K, p, K2, sh2)[c]; const unsigned w[4] = {k.x, k.y, k.z, k.w};
+        const int p = np > TOP ? sel[t * TOP + i] : i; const uint4 k = NEAR(const uint4, K, p, K2, sh2, 0)[c]; const unsigned w[4] = {k.x, k.y, k.z, k.w};
         float a[8]; FOR(h, 8) a[h] = 0;
         FOR(e, 4) { const float lo = half((u16)w[e]), hi = half((u16)(w[e] >> 16)); FOR(h, 8) a[h] = fmaf(hi, y[h][e * 2 + 1], fmaf(lo, y[h][e * 2], a[h])); }
         FOR(h, 8) for (int d = 16; d; d >>= 1) a[h] += __shfl_xor_sync(~0u, a[h], d);
@@ -278,13 +401,13 @@ G void nkeys(const float *R_ big, const u16 *R_ K, const int *R_ sel, float *R_ 
     if (id < 8) { float a = sh[0][id]; for (int w = 1; w < 8; w++) a = fmaxf(a, sh[w][id]); M[(t * 8 + pt) * 8 + id] = a; }
 }
 // a part's sums: the weights (not yet divided by their sum), and the values times them
-G void nvals(const u16 *R_ V, const int *R_ sel, const float *R_ W, const float *R_ M, float *R_ PO, float *R_ PS, int pos0, int st, int lim, const u16 *R_ V2, int sh2) {
+G void nvals(const u16 *R_ V, const int *R_ sel, const float *R_ W, const float *R_ M, float *R_ PO, float *R_ PS, int pos0, int st, int lim, const u16 *R_ V2, int sh2, const int *R_ wh, const char *R_ shelf) {
     __shared__ float sh[8][32][32], sw[8][8];
     const int t = blockIdx.x, pt = blockIdx.y, id = threadIdx.x, c = id % 32, np = pos0 + t + 1, cnt = min(np, (int)TOP); float o[8][8], m[8], s[8];
     FOR(h, 8) { s[h] = 0; m[h] = -1e30f; for (int i = 0; i * PART < cnt; i++) m[h] = fmaxf(m[h], M[(t * 8 + i) * 8 + h]); FOR(i, 8) o[h][i] = 0; }
     for (int j = 0; j < 32; j++) {
         const int i = pt * PART + id / 32 * 32 + j; if (i >= cnt) break;
-        const int p = np > TOP ? sel[t * TOP + i] : i; const uint4 k = FAR(const uint4, V, p, V2, sh2)[c]; const unsigned w[4] = {k.x, k.y, k.z, k.w};
+        const int p = np > TOP ? sel[t * TOP + i] : i; const uint4 k = NEAR(const uint4, V, p, V2, sh2, 512)[c]; const unsigned w[4] = {k.x, k.y, k.z, k.w};
         float x[8]; FOR(e, 4) { x[e * 2] = half((u16)w[e]); x[e * 2 + 1] = half((u16)(w[e] >> 16)); }
         FOR(h, 8) { const float a = expf((W[((size_t)t * TOP + i) * 8 + h] - m[h]) * 0.0625f); s[h] += a; FOR(e, 8) o[h][e] = fmaf(a, x[e], o[h][e]); }
     }

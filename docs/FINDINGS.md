@@ -331,6 +331,24 @@ Its SSD reads 1.3 GB/s. 3988 tokens read, 300 written, second round; the same bi
 - At 20k tokens attention costs a pass of 16 about 56 ms (9 at 1k), close to the processor's arithmetic, not its memory.
 - Fetching weights ahead by hand made passes of 8 and more vectors slower; the processor's own fetching is better.
 
+## Mistral 5 Nano in long chats (two laptops, 2026-12-24)
+
+The card's work at 62,000 tokens, each kernel timed by itself (`A16_LAPS=2`, the Dell), in ms; before and after:
+
+| | 256 tokens read | a written pass (1 to 4 tokens) |
+|---|---|---|
+| Index keys of all positions (`nscore`) | 407 / 196 | 5.1 / 5.2 |
+| The best 2,048 (`npick`) | 68 / 57 | 3.3 / 1.8 |
+| Their keys and values, bringing them included | 462 / 84 | 6.3 / 3.3 |
+| All kernels | 1,715 / 1,038 | 46.9 / 42.6 |
+
+- Before, each token read its far positions over PCIe by itself. A pass's tokens mostly want the same ones, and so does the next pass.
+- The scan of the index keys was held up by reading the block's shared memory, not by the arithmetic or the card's memory: more tokens a block changed nothing, four positions a thread gave 10%. What helped: a quarter of
+  the channels at a time, so that 128 positions and 16 tokens fit, with eight pairs a thread. The sums keep their order, so the bits are the same.
+- 1,024 threads choose faster for a few tokens (one block each), 256 for many.
+- As far positions became cheap, fewer near ones leave the cards more room: at 62,000 tokens they do 21% of the experts' work instead of 13% (hot, writing 21.5 against 20.2 tok/s).
+- Not done: the index in 8 bits with exact scores for the close ones, as for Qwen4. For writing it could save at most about 4 ms of some 110 a pass.
+
 ## Ideas not tried
 
 - The server: a higher `ttm.pages_limit` (a boot setting) would let the chip share the experts of all layers: by calculation 160 to 170 tokens a second. That memory

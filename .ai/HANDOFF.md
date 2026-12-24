@@ -2,7 +2,7 @@
 
 ## Last Updated
 
-Date: 2026-12-23
+Date: 2026-12-24
 Agent: Claude Code (Opus 5.6)
 
 ## Current State
@@ -24,6 +24,15 @@ of 2026-12-22.
 
 ## Recently Completed
 
+- 2026-12-24: **Nano faster in long chats** (asked for: writing had fallen to 15 to 17 tok/s at 60,000 to 70,000 tokens). Changed: `src/gpu/nano.cu`, `nano.ptx`, `pair.rs`, `cuda.rs` (`set`), `src/nano.rs`
+  (`ctx=`, `state=`). How: PROJECT.md, "On two laptops"; times: FINDINGS. The two computers' version changed, so both need the same build. Installed on both (before: `a16.before-longchat`).
+  At 62,000 tokens with both laptops hot (16 and 15 W), three rounds in turn: reading 85 to 87 tok/s against 71 to 83 (71 to 72 once both were hot), writing 22.3, 21.0, 20.7 against 21.4, 20.1, 19.2.
+  At 3,000 and 20,000 tokens no difference beyond the noise (1 to 2%). So writing gained only about 5 to 8%: there the processors set the pace, and they are held back by heat.
+  Checked: the same bits as before (logits and written tokens) at 62,000 tokens, and at 4,600 with `A16_NEAR=500` (passes of 17 and 256) and `A16_NEAR=3000` (passes of 7); the same 600, 450, 400 and 350 written tokens;
+  21 tests on Windows. Through the launcher: a chat of 14,530 tokens, a second question (14,529 kept), a picture. Not tested: chats past 63,000 tokens with this build, Qwen4 on the Dell with it
+  (`cuda.rs` only got one function more; `accuracy.sh` was not run).
+  **The Dell does get over the heat**: after about 50 minutes' rest it was at full speed again (66 to 71 ms a pass), so `thermald` need not be restarted, as thought below. But it lasts only about two minutes of hard work. A tower
+  fan on its open bottom took off 1 or 2 degrees and gave no speed. The owner's own chats went up to 77,700 tokens.
 - 2026-12-23, evening: **Nano read every chat anew** (the owner saw it). JoltDesk's note stands only in the newest message, and Nano's one kept state lay behind it. Now six states, as for Qwen4 (`src/nanochat.rs`,
   `src/gpu/pair.rs`; the two computers' version changed, so both need the same build). Checked: chats with such notes read 153 and 158 tokens instead of 1,670 and 1,804, with the same replies as read anew;
   `pair-long` the same bits, the same 250 drafted tokens; 21 tests on Windows. The log now says how much of a prompt was as before.

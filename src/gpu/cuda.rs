@@ -106,6 +106,7 @@ impl Cu {
     pub fn put<T>(&self, v: &[T]) -> u64 { let p = self.alloc(size_of_val(v)); self.up(p, v); p }
     pub fn up<T>(&self, d: u64, v: &[T]) { unsafe { ok((self.a.up)(d, v.as_ptr() as *const c_void, size_of_val(v))) } }
     pub fn down<T>(&self, v: &mut [T], s: u64) { unsafe { ok((self.a.down)(v.as_mut_ptr() as *mut c_void, s, size_of_val(v))) } }
+    pub fn set(&self, d: u64, byte: u8, bytes: usize) { unsafe { ok((self.a.set)(d, byte, bytes)) } }
     pub fn zero(&self, d: u64, bytes: usize) { unsafe { ok((self.a.set)(d, 0, bytes)) } }
     /// In turn with the kernels, without waiting; n numbers. The memory here must be `host`'s.
     pub fn send<T>(&self, d: u64, s: *const T, n: usize) { unsafe { ok((self.a.up_a)(d, s as *const c_void, n * size_of::<T>(), self.q)) } }
