@@ -41,7 +41,7 @@ Since 2026-12-21 the launcher on the two NVIDIA laptops (ThinkPad P1; Dell Preci
 | `src/glimchat.rs`, `glimeye.rs` | its chat format and side of the server; its vision tower |
 | `src/nano.rs`, `b32.rs`, `src/gpu/nano.rs`, `nano.cu` | Mistral 5 Nano (NVIDIA laptops only): the forward pass and `a16 nano`; its products; its layers on the card |
 | `src/gpu/pair.rs`, `src/nanochat.rs` | Nano on two laptops; its chat format and side of the server |
-| `src/gate.rs`, `paint.rs` | the launcher; pictures on request through stable-diffusion.cpp |
+| `src/gate.rs`, `paint.rs`, `song.rs` | the launcher; pictures on request through stable-diffusion.cpp, songs through acestep.cpp |
 | `src/load.rs`, `gguf.rs` | weights into this engine's layout; the GGUF reader |
 | `src/pool.rs`, `sys.rs`, `linux.rs` | pinned threads and barriers; Windows calls; the same for Linux |
 | `src/arm`, `src/x86` | the kernels of `kern`, `attn`, `delta` and `vision` for each processor, under the same names |
@@ -100,6 +100,20 @@ to the size asked for; a shrunk one is written as an uncompressed PNG (2048 x 13
 Without the setting, "make it 2k" has Klein redraw it: 342 s, 1808 x 1200, and the colours change. A new picture at 2048 x 1152 with Klein: 199 s.
 Steps count only between `sampling started` and `sample completed`: the decoder's tiles are printed the same way, and may be 16 too.
 `sd-cli` ends a step's line with ESC[K and sends the line break only with the next step.
+
+**Songs through the launcher** (asked for on 2026-12-24; `src/song.rs`, `sing` in `src/gate.rs`; off unless `acestep` is set, with `ace`, `acedevice`, `songs`). Asked for with fixed phrases, as
+pictures are (`want`; a picture is looked for first). "Write a song" is left to the engine: its words alone may be meant. Four ways:
+- a song: the engine (the model the request names) writes title, style, language, tempo, key and words (`ask`, `sheet`), then is unloaded, and `ace-lm` and `ace-synth` run one after the other;
+- music, a tune, "instrumental", "no vocals": no engine, `lyrics` is `[Instrumental]`, 2 minutes unless a length is named;
+- words in the message (after a line ending in "lyrics:", or from the first `[Verse]` on): no engine, the planner fills out the style;
+- "make it slower" right after a song: the engine rewrites the last reply. It is a new recording, not the same one changed.
+
+Reply: `[song](<host>/audio/<32 hex>.mp3)`, then `ACE-Step 1.5, 1:30, 57 s`, `**title**`, `Style: ...`, `Tempo: 96, G major`, the words (two spaces at each line's end). Thinking: `Writing the song.`, `Making the song.`,
+`Step 3 of 10, about 45 s left` (tenths of the work; numbers may be skipped). `GET /audio/<id>.mp3` needs no key and answers with the whole file (no ranges). JoltDesk is to rely on this.
+Why the engine writes: ACE-Step's own planner (1.7B) ignored the request (`lm_mode` inspire: a dog in the snow came out in Russian, a lost truck in French about one Nicolas). Asked for a number of lines, Qwen4 wrote twice as
+many; it keeps to named parts of four lines. Length without a wish: 5 s a line and 10 more, 45 s to 4 minutes (`MOST`; longer was not tried).
+Measured (T2000, Vulkan, Q8_0): 30 s of song in 20 s, 1:00 in 36, 1:30 in 57, 3:40 in 114; the words before that take 40 to 45 s with loading. `--max-seq 4096` in place of 8,192: 3.0 GB of the card for the planner, not 3.7, and
+48 codes a second, not 40. `ace-understand` needs `--vae-chunk 256 --max-seq 5120` on 4 GB.
 
 **Local Image Studio**, the owner's image app that uses `a16 draw`, is in its own public repository,
 `nikunjsingh93/local-image-studio` (since 2026-12-15): `studio.py` (the server, its sd-cli scripts), `assets/` (the page, the

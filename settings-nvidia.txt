@@ -50,6 +50,13 @@ block = 2048
 # sddevice = Vulkan1
 # pictures = /path/to/pictures
 
+# Songs on request ("make a song about ..."), made by acestep.cpp while the model is out of memory: the folder with ACE-Step 1.5's four .gguf files
+# (planner, text encoder, transformer, decoder), the folder with the programs ace-lm and ace-synth, the card's name there, and where songs are kept.
+# acestep = /path/to/ACE-Step-1.5
+# ace = /path/to/acestep.cpp/build
+# acedevice = Vulkan1
+# songs = /path/to/songs
+
 # Mistral 5 Nano beside the model above, on this laptop and a second one joined by Thunderbolt: its first .gguf (the mtp- file beside it), and where
 # `a16 nano-help <the same .gguf> at=<address>:<port>` waits on the second. Requests that name the model mistral-5-nano go to it; only one is in memory.
 # nano = /path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf

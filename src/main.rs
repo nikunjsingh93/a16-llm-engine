@@ -42,6 +42,7 @@ mod nanochat;
 #[cfg(target_arch = "aarch64")]
 mod npy;
 mod paint;
+mod song;
 mod pool;
 #[cfg(target_arch = "aarch64")]
 mod q4;
@@ -102,11 +103,11 @@ fn settings(text: &str) -> Result<Vec<(String, String)>, String> {
             "idle" => 0..=86400,
             "ram" => 0..=1024,
             "heat" => 0..=110,
-            "mmproj" | "host" | "key" | "card" | "page" | "klein" | "flux3" | "zimage" | "upscaler" | "sd" | "sddevice" | "pictures" | "nano" | "peer" => {
+            "mmproj" | "host" | "key" | "card" | "page" | "klein" | "flux3" | "zimage" | "upscaler" | "sd" | "sddevice" | "pictures" | "acestep" | "ace" | "acedevice" | "songs" | "nano" | "peer" => {
                 o.push((k, v.to_string()));
                 continue;
             }
-            _ => return Err(bad("no such setting (ctx, port, mmproj, most, drafts, guesses, block, pt, dt, host, key, page, idle, card, ram, heat, klein, flux3, zimage, upscaler, sd, sddevice, pictures, nano, peer, nanoctx)")),
+            _ => return Err(bad("no such setting (ctx, port, mmproj, most, drafts, guesses, block, pt, dt, host, key, page, idle, card, ram, heat, klein, flux3, zimage, upscaler, sd, sddevice, pictures, acestep, ace, acedevice, songs, nano, peer, nanoctx)")),
         };
         if !number(v).is_some_and(|n| within.contains(&n)) {
             return Err(bad(&format!("this takes a number from {} to {}", within.start(), within.end())));
@@ -253,7 +254,7 @@ fn gate() {
         v
     });
     let most = if eye_file(std::path::Path::new(&model)).is_some() { num("most", 1024).clamp(64, model::CELLS as usize) } else { 0 };
-    let mine = ["port=", "host=", "key=", "page=", "idle=", "follow=", "klein=", "flux3=", "zimage=", "upscaler=", "sd=", "sddevice=", "pictures=", "nano=", "peer=", "nanoctx="];
+    let mine = ["port=", "host=", "key=", "page=", "idle=", "follow=", "klein=", "flux3=", "zimage=", "upscaler=", "sd=", "sddevice=", "pictures=", "acestep=", "ace=", "acedevice=", "songs=", "nano=", "peer=", "nanoctx="];
     // the image models: a folder for each, and stable-diffusion.cpp's sd-cli
     let files = |k: &str| arg(k).map(|d| paint::Files::find(std::path::Path::new(&d)).unwrap_or_else(|e| stop(format!("{k}: {e}"))));
     let (klein, flux3, zimage) = (files("klein"), files("flux3"), files("zimage"));
@@ -264,6 +265,13 @@ fn gate() {
         let upscaler = arg("upscaler").map(std::path::PathBuf::from);
         if let Some(f) = upscaler.as_ref().filter(|f| !f.is_file()) { stop(format!("upscaler: no file at {}", f.display())) }
         paint::Conf { sd, device: arg("sddevice"), klein, flux3, zimage, upscaler, out: need("pictures").into() }
+    });
+    // the song model: its folder, and acestep.cpp's programs
+    let song = arg("acestep").map(|d| {
+        let need = |k: &str| arg(k).unwrap_or_else(|| stop(format!("songs need the setting {k} too")));
+        let c = song::Conf { models: d.into(), ace: need("ace").into(), device: arg("acedevice"), out: need("songs").into() };
+        c.check().unwrap_or_else(|e| stop(format!("acestep: {e}")));
+        c
     });
     let rest = std::env::args().skip(3).filter(|a| !mine.iter().any(|m| a.starts_with(m)));
     let model = vec!["serve".to_string(), model].into_iter().chain(rest).collect();
@@ -288,6 +296,7 @@ fn gate() {
         args,
         second: serve::NANO.name,
         paint,
+        song,
     })
 }
 fn main() {

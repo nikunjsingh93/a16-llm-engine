@@ -130,6 +130,7 @@ const SAME: &str = "Keep this picture exactly the same, only sharper, with more 
 const MOST: usize = 1792;
 /// A picture that takes longer is given up, so that a stuck one does not keep the engine away.
 const MINUTES: u64 = 45;
+const PICTURE: &str = "the picture";
 const NOUNS: [&str; 10] = ["image", "picture", "photo", "photograph", "pic", "illustration", "painting", "drawing", "wallpaper", "portrait"];
 const MAKE: [&str; 7] = ["create", "generate", "make", "draw", "paint", "render", "give"];
 const EDIT: [&str; 20] = [
@@ -335,7 +336,7 @@ pub struct Made {
     pub about: String,
 }
 /// A number nobody can guess: the standard library's hash tables are seeded by the system.
-fn random() -> u64 {
+pub fn random() -> u64 {
     use std::hash::{BuildHasher, Hasher, RandomState};
     RandomState::new().build_hasher().finish()
 }
@@ -356,7 +357,7 @@ fn source(c: &Conf, u: &str) -> Result<Pixmap, String> {
     crate::image::decode(&b)
 }
 /// Files removed again when the job ends, however it ends.
-struct Temp(Vec<PathBuf>);
+pub struct Temp(pub Vec<PathBuf>);
 impl Drop for Temp {
     fn drop(&mut self) {
         for p in &self.0 {
@@ -364,9 +365,12 @@ impl Drop for Temp {
         }
     }
 }
-/// Runs `sd-cli` to its end; `count` finds the steps in its lines. Ok(false): nobody waits any more.
-fn run(mut p: Command, part: &Path, t: Instant, count: &mut dyn FnMut(&str) -> Option<(usize, usize)>, tell: &mut dyn FnMut(Option<(usize, usize)>) -> bool) -> Result<bool, String> {
-    let mut k = p.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("sd-cli: {e}"))?;
+type Steps = Option<(usize, usize)>;
+/// Runs a program that makes `what` ("the picture") in the file `part`, to its end; `count` finds the steps in its lines. It is stopped `most` minutes
+/// after `t`. Ok(false): nobody waits any more.
+pub fn run(mut p: Command, what: &str, most: u64, part: &Path, t: Instant, count: &mut dyn FnMut(&str) -> Steps, tell: &mut dyn FnMut(Steps) -> bool) -> Result<bool, String> {
+    let name = Path::new(p.get_program()).file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let mut k = p.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("{name}: {e}"))?;
     let (tx, rx) = channel();
     let pipes: [Box<dyn Read + Send>; 2] = [Box::new(k.stdout.take().unwrap()), Box::new(k.stderr.take().unwrap())];
     for mut r in pipes {
@@ -402,19 +406,19 @@ fn run(mut p: Command, part: &Path, t: Instant, count: &mut dyn FnMut(&str) -> O
         }
         if now.is_some() || heard.elapsed().as_millis() >= 250 {
             heard = Instant::now();
-            let late = t.elapsed().as_secs() > MINUTES * 60;
+            let late = t.elapsed().as_secs() > most * 60;
             if late || !tell(now) {
                 let _ = k.kill();
                 let _ = k.wait();
-                return if late { Err(format!("the picture took over {MINUTES} minutes and was stopped")) } else { Ok(false) };
+                return if late { Err(format!("{what} took over {most} minutes and was stopped")) } else { Ok(false) };
             }
         }
     }
     let e = k.wait().map_err(|e| e.to_string())?;
     if !e.success() || !part.is_file() {
-        println!("sd-cli ended with {e}:");
+        println!("{name} ended with {e}:");
         tail.iter().for_each(|l| println!("  {l}"));
-        return Err("the picture could not be made: see the launcher's log".into());
+        return Err(format!("{what} could not be made: see the launcher's log"));
     }
     Ok(true)
 }
@@ -439,7 +443,7 @@ fn enlarge(c: &Conf, up: Up, model: &Path, src: Pixmap, tell: &mut dyn FnMut(Opt
         let n = a * 10 / b;
         (n > last).then(|| last = n).map(|_| (n, 10))
     };
-    if !run(p, &part, t, &mut count, tell)? {
+    if !run(p, PICTURE, MINUTES, &part, t, &mut count, tell)? {
         return Ok(None);
     }
     if (w, h) == (src.w * 4, src.h * 4) {
@@ -514,7 +518,7 @@ pub fn make(c: &Conf, q: &Want, tell: &mut dyn FnMut(Option<(usize, usize)>) -> 
         drawing = (drawing || l.contains("sampling started")) && !l.contains("sample completed");
         step(l).filter(|_| drawing)
     };
-    if !run(p, &part, t, &mut count, tell)? {
+    if !run(p, PICTURE, MINUTES, &part, t, &mut count, tell)? {
         return Ok(None);
     }
     std::fs::rename(&part, &done).map_err(|e| e.to_string())?;

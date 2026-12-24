@@ -3,9 +3,10 @@
 //!
 //! It may listen to other machines, and then every request needs a key. The engine behind it listens to this one only.
 //!
-//! Where image models are set up, it answers messages that ask for a picture itself (paint.rs), with the engine unloaded meanwhile.
+//! Where image models are set up, it answers messages that ask for a picture itself (paint.rs), with the engine unloaded meanwhile;
+//! songs likewise (song.rs), once the engine has written their words.
 use crate::json::{J, obj, s};
-use crate::{paint, serve};
+use crate::{paint, serve, song};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::process::{Child, Command};
@@ -30,6 +31,8 @@ pub struct Conf {
     pub second: &'static str,
     /// the image models, if any are set up
     pub paint: Option<paint::Conf>,
+    /// the song model, if it is set up
+    pub song: Option<song::Conf>,
 }
 struct Kid {
     c: Child,
@@ -158,14 +161,14 @@ impl Gate {
         true
     }
     /// Ends the engine once nobody uses it, and keeps it from loading while the guard is held; None: the client left meanwhile.
-    fn alone(&self, w: &TcpStream) -> Option<MutexGuard<'_, Option<Kid>>> {
+    fn alone(&self, w: &TcpStream, what: &str) -> Option<MutexGuard<'_, Option<Kid>>> {
         loop {
             if let Ok(mut k) = self.kid.try_lock() {
                 if self.busy.load(Acquire) == 0 {
                     if let Some(mut x) = k.take() {
                         let _ = x.c.kill();
                         let _ = x.c.wait();
-                        println!("unloaded the model: a picture was asked for");
+                        println!("unloaded the model: a {what} was asked for");
                     }
                     return Some(k);
                 }
@@ -288,6 +291,13 @@ fn conn(g: &Gate, mut w: TcpStream) -> std::io::Result<()> {
                 None => fail(&mut w, "404 Not Found", "no such picture"),
             };
         }
+        ("GET", p) if p.starts_with("/audio/") && g.c.song.is_some() => {
+            let id = p[7..].strip_suffix(".mp3").filter(|x| paint::is_id(x));
+            return match id.and_then(|x| std::fs::read(g.c.song.as_ref().unwrap().out.join(format!("{x}.mp3"))).ok()) {
+                Some(b) => send(&mut w, "200 OK", "audio/mpeg", &b),
+                None => fail(&mut w, "404 Not Found", "no such song"),
+            };
+        }
         _ => {}
     }
     if g.c.keys.is_empty() {
@@ -333,17 +343,21 @@ fn conn(g: &Gate, mut w: TcpStream) -> std::io::Result<()> {
                 w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
             }
             let (mut rest, mut which) = (rest, 0);
-            if g.c.paint.is_some() || g.c.args.len() > 1 {
+            if g.c.paint.is_some() || g.c.song.is_some() || g.c.args.len() > 1 {
                 // (read whole, to see what it asks for)
                 if long > 256 << 20 {
                     return fail(&mut w, "413 Payload Too Large", "a request may take 256 MB");
                 }
                 let Some(q) = body(&mut w, &mut rest, long)? else { return Ok(()) };
                 which = g.which(&q);
-                if let Some((p, x)) = g.c.paint.as_ref().and_then(|p| Some((p, paint::want(q.get("messages").arr())?))) {
-                    let proto = get("x-forwarded-proto").filter(|x| *x == "https").unwrap_or("http");
-                    let at = format!("{proto}://{}", get("host").unwrap_or("127.0.0.1"));
-                    return picture(g, w, p, &x, &at, q.get("stream").bool() == Some(true));
+                let proto = get("x-forwarded-proto").filter(|x| *x == "https").unwrap_or("http");
+                let at = format!("{proto}://{}", get("host").unwrap_or("127.0.0.1"));
+                let (msgs, stream) = (q.get("messages").arr(), q.get("stream").bool() == Some(true));
+                if let Some((p, x)) = g.c.paint.as_ref().and_then(|p| Some((p, paint::want(msgs)?))) {
+                    return picture(g, w, p, &x, &at, stream);
+                }
+                if let Some((p, x)) = g.c.song.as_ref().and_then(|p| Some((p, song::want(msgs)?))) {
+                    return sing(g, w, p, &x, &at, stream, which);
                 }
             }
             let (port, _busy) = match g.up(which, &w) {
@@ -372,63 +386,155 @@ fn conn(g: &Gate, mut w: TcpStream) -> std::io::Result<()> {
         _ => fail(&mut w, "404 Not Found", "no such address: this server has /v1/chat/completions and /v1/models"),
     }
 }
-/// Makes a picture and answers as the engine would: a chat reply with a link to it; its steps come as thinking.
-fn picture(g: &Gate, mut w: TcpStream, c: &paint::Conf, q: &paint::Want, at: &str, stream: bool) -> std::io::Result<()> {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    let whole = |kind: &str, part: &str, d: J, why: J| {
+/// A chat reply of the launcher's own, in the engine's form: what is under way comes as thinking.
+struct Own {
+    w: TcpStream,
+    stream: bool,
+    now: Duration,
+    beat: Instant,
+}
+impl Own {
+    fn new(w: TcpStream, stream: bool, first: &str) -> std::io::Result<Own> {
+        let mut o = Own { w, stream, now: SystemTime::now().duration_since(UNIX_EPOCH).unwrap(), beat: Instant::now() };
+        if stream {
+            write!(o.w, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n{CORS}Connection: close\r\n\r\n")?;
+            o.w.write_all(o.chunk("role", "assistant").as_bytes())?;
+            o.w.write_all(o.chunk("reasoning_content", first).as_bytes())?;
+        }
+        Ok(o)
+    }
+    fn whole(&self, kind: &str, part: &str, d: J, why: J) -> String {
         let c = obj([("index", J::Num(0.0)), (part, d), ("finish_reason", why)]);
         let n = J::Num(0.0);
-        let mut o = vec![("id", s(&format!("chatcmpl-{:x}", now.as_nanos()))), ("object", s(kind)), ("created", J::Num(now.as_secs() as f64))];
+        let mut o = vec![("id", s(&format!("chatcmpl-{:x}", self.now.as_nanos()))), ("object", s(kind)), ("created", J::Num(self.now.as_secs() as f64))];
         o.extend([("model", s(serve::NAME)), ("choices", J::Arr(vec![c.clone()]))]);
         if *c.get("finish_reason") != J::Null {
             o.push(("usage", obj([("prompt_tokens", n.clone()), ("completion_tokens", n.clone()), ("total_tokens", n)])));
         }
         J::Obj(o.into_iter().map(|(k, v)| (k.to_string(), v)).collect()).text(false)
-    };
-    let chunk = |k: &str, t: &str| format!("data: {}\n\n", whole("chat.completion.chunk", "delta", obj([(k, s(t))]), J::Null));
-    if stream {
-        write!(w, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n{CORS}Connection: close\r\n\r\n")?;
-        w.write_all(chunk("role", "assistant").as_bytes())?;
-        w.write_all(chunk("reasoning_content", if q.edit { "Editing the picture.\n" } else { "Making the picture.\n" }).as_bytes())?;
     }
+    fn chunk(&self, k: &str, t: &str) -> String {
+        format!("data: {}\n\n", self.whole("chat.completion.chunk", "delta", obj([(k, s(t))]), J::Null))
+    }
+    /// A line about the work, if there is one; whether the client is still there. Asked often.
+    fn tell(&mut self, line: Option<String>) -> bool {
+        let t = match line {
+            Some(l) => self.chunk("reasoning_content", &l),
+            // (a comment line, so that nothing on the way takes the connection for dead)
+            None if self.beat.elapsed().as_secs() >= 5 => ":\n\n".to_string(),
+            None => return !serve::gone(&self.w),
+        };
+        self.beat = Instant::now();
+        if self.stream { self.w.write_all(t.as_bytes()).is_ok() } else { !serve::gone(&self.w) }
+    }
+    /// The answer, or why there is no `what`.
+    fn end(mut self, what: &str, r: Result<String, String>) -> std::io::Result<()> {
+        let m = match r {
+            Ok(m) => m,
+            Err(e) if self.stream => {
+                println!("no {what}: {e}");
+                let e = obj([("error", obj([("message", s(&e)), ("type", s("server_error"))]))]);
+                return write!(self.w, "data: {}\n\n", e.text(false));
+            }
+            Err(e) => {
+                println!("no {what}: {e}");
+                return fail(&mut self.w, "500 Internal Server Error", &e);
+            }
+        };
+        if self.stream {
+            let end = self.whole("chat.completion.chunk", "delta", obj([]), s("stop"));
+            let t = self.chunk("content", &m);
+            return write!(self.w, "{t}data: {end}\n\ndata: [DONE]\n\n");
+        }
+        let m = obj([("role", s("assistant")), ("content", s(&m))]);
+        let t = self.whole("chat.completion", "message", m, s("stop"));
+        send(&mut self.w, "200 OK", "application/json", t.as_bytes())
+    }
+}
+/// "about 40 s left", in steps of 5
+fn left(s: f64) -> String {
+    format!(", about {:.0} s left", (s / 5.0).ceil() * 5.0)
+}
+/// Makes a picture and answers as the engine would: a chat reply with a link to it.
+fn picture(g: &Gate, w: TcpStream, c: &paint::Conf, q: &paint::Want, at: &str, stream: bool) -> std::io::Result<()> {
+    let mut o = Own::new(w, stream, if q.edit { "Editing the picture.\n" } else { "Making the picture.\n" })?;
     let r = {
-        let Some(_k) = g.alone(&w) else { return Ok(()) };
-        let (mut beat, mut stepped) = (Instant::now(), None::<Instant>);
+        let Some(_k) = g.alone(&o.w, "picture") else { return Ok(()) };
+        let mut stepped = None::<Instant>;
         paint::make(c, q, &mut |step| {
-            let t = match step {
-                Some((a, b)) => {
-                    // (the first step's time has the loading in it; turning the result into a picture takes about as long as a step)
-                    let left = stepped.replace(Instant::now()).map(|t| t.elapsed().as_secs_f64() * (b - a.min(b) + 1) as f64);
-                    let left = left.map_or(String::new(), |s| format!(", about {:.0} s left", (s / 5.0).ceil() * 5.0));
-                    chunk("reasoning_content", &format!("Step {a} of {b}{left}\n"))
-                }
-                // (a comment line, so that nothing on the way takes the connection for dead)
-                None if beat.elapsed().as_secs() >= 5 => ":\n\n".to_string(),
-                None => return !serve::gone(&w),
-            };
-            beat = Instant::now();
-            if stream { (&w).write_all(t.as_bytes()).is_ok() } else { !serve::gone(&w) }
+            o.tell(step.map(|(a, b)| {
+                // (the first step's time has the loading in it; turning the result into a picture takes about as long as a step)
+                let rest = stepped.replace(Instant::now()).map(|t| t.elapsed().as_secs_f64() * (b - a.min(b) + 1) as f64);
+                format!("Step {a} of {b}{}\n", rest.map_or(String::new(), left))
+            }))
         })
     };
-    let m = match r {
-        Ok(Some(m)) => format!("![picture]({at}/images/{}.png)\n\n{}", m.id, m.about),
-        Ok(None) => return Ok(()),
-        Err(e) if stream => {
-            println!("no picture: {e}");
-            let e = obj([("error", obj([("message", s(&e)), ("type", s("server_error"))]))]);
-            return write!(w, "data: {}\n\n", e.text(false));
-        }
-        Err(e) => {
-            println!("no picture: {e}");
-            return fail(&mut w, "500 Internal Server Error", &e);
-        }
-    };
-    if stream {
-        let end = whole("chat.completion.chunk", "delta", obj([]), s("stop"));
-        return write!(w, "{}data: {end}\n\ndata: [DONE]\n\n", chunk("content", &m));
+    match r {
+        Ok(None) => Ok(()),
+        Ok(Some(m)) => o.end("picture", Ok(format!("![picture]({at}/images/{}.png)\n\n{}", m.id, m.about))),
+        Err(e) => o.end("picture", Err(e)),
     }
-    let m = obj([("role", s("assistant")), ("content", s(&m))]);
-    send(&mut w, "200 OK", "application/json", whole("chat.completion", "message", m, s("stop")).as_bytes())
+}
+/// Makes a song, in the same way; the engine (the model the request names) writes its words first.
+fn sing(g: &Gate, w: TcpStream, c: &song::Conf, q: &song::Want, at: &str, stream: bool, which: usize) -> std::io::Result<()> {
+    let writes = q.writes();
+    let mut o = Own::new(w, stream, if writes { "Writing the song.\n" } else { "Making the song.\n" })?;
+    let mut words = String::new();
+    if writes {
+        let r = g.up(which, &o.w).and_then(|(port, _busy)| written(port, &q.ask(), &mut || o.tell(None)));
+        match r {
+            Ok(Some(t)) => words = t,
+            Ok(None) => return Ok(()),
+            Err(e) => return o.end("song", Err(e)),
+        }
+    }
+    let mut sheet = match q.sheet(&words) {
+        Ok(x) => x,
+        Err(e) => return o.end("song", Err(e)),
+    };
+    if writes && !o.tell(Some("Making the song.\n".into())) {
+        return Ok(());
+    }
+    let r = {
+        let Some(_k) = g.alone(&o.w, "song") else { return Ok(()) };
+        song::make(c, q, &mut sheet, &mut |step| o.tell(step.map(|(a, b, s)| format!("Step {a} of {b}{}\n", left(s)))))
+    };
+    match r {
+        Ok(None) => Ok(()),
+        Ok(Some(m)) => o.end("song", Ok(song::reply(at, &m, &sheet))),
+        Err(e) => o.end("song", Err(e)),
+    }
+}
+/// The engine's whole reply to a request of the launcher's own; None: `wait`, asked four times a second, says that nobody waits any more.
+fn written(port: u16, q: &J, wait: &mut dyn FnMut() -> bool) -> Result<Option<String>, String> {
+    let (q, bad) = (q.text(false), |e: std::io::Error| format!("the engine did not answer: {e}"));
+    let mut k = TcpStream::connect(("127.0.0.1", port)).map_err(bad)?;
+    write!(k, "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{q}", q.len()).map_err(bad)?;
+    k.set_read_timeout(Some(Duration::from_millis(250))).map_err(bad)?;
+    let (mut b, mut t) = (vec![], [0u8; 4096]);
+    loop {
+        match k.read(&mut t) {
+            Ok(0) => break,
+            Ok(n) => b.extend_from_slice(&t[..n]),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(e) => return Err(bad(e)),
+        }
+        if !wait() {
+            // (the engine sees that its client is gone, and stops)
+            let _ = k.shutdown(Shutdown::Both);
+            return Ok(None);
+        }
+        // (whole once its body parses, whether or not the engine closes the connection)
+        if let Some(x) = answer(&b) { return x.map(Some) }
+    }
+    answer(&b).unwrap_or(Err("the engine ended before it had written the song: see the launcher's log".into())).map(Some)
+}
+/// The text in a complete HTTP answer to a chat request; None: more is to come.
+fn answer(b: &[u8]) -> Option<Result<String, String>> {
+    let i = b.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let j = J::parse(std::str::from_utf8(&b[i + 4..]).ok()?)?;
+    if let Some(e) = j.get("error").get("message").str() { return Some(Err(e.into())) }
+    Some(Ok(j.get("choices").arr().first().map_or("", |c| c.get("message").get("content").str().unwrap_or("")).to_string()))
 }
 /// The engine's answer to the client, as it comes.
 fn relay(k: &mut TcpStream, w: &mut TcpStream) -> std::io::Result<()> {
@@ -454,7 +560,7 @@ mod tests {
     fn doors() {
         let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = l.local_addr().unwrap().port();
-        let c = Conf { host: "127.0.0.1".into(), port, keys: vec!["abc".into()], page: true, idle: Duration::ZERO, models: vec!["{\"object\":\"model\"}".into()], args: vec![vec![]], second: "", paint: None };
+        let c = Conf { host: "127.0.0.1".into(), port, keys: vec!["abc".into()], page: true, idle: Duration::ZERO, models: vec!["{\"object\":\"model\"}".into()], args: vec![vec![]], second: "", paint: None, song: None };
         let g = Arc::new(Gate { c, kid: Mutex::new(None), busy: AtomicUsize::new(0), last: Mutex::new(Instant::now()) });
         std::thread::spawn(move || for s in l.incoming().flatten() { let _ = conn(&g, s); });
         let is = |t: &str, code: &str| {
@@ -476,13 +582,20 @@ mod tests {
             is(&format!("GET /etc/passwd HTTP/1.1\r\n{k}\r\n"), "404");
         }
     }
+    #[test]
+    fn answers() {
+        let is = |t: &str| answer(t.as_bytes());
+        assert_eq!(is("HTTP/1.1 200 OK\r\n\r\n{\"choices\":[{\"message\":{\"content\":\"a\\nb\"}}]}"), Some(Ok("a\nb".into())));
+        assert_eq!(is("HTTP/1.1 400 x\r\n\r\n{\"error\":{\"message\":\"no\"}}"), Some(Err("no".into())));
+        assert_eq!([is("HTTP/1.1 200 OK\r\nA: b\r\n"), is("HTTP/1.1 200 OK\r\n\r\n{\"choices\":[")], [None, None]);
+    }
     /// Two models: both are listed, and a request goes to the second only by its name.
     #[test]
     fn two_models() {
         let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = l.local_addr().unwrap().port();
         let m = |n: &str| format!("{{\"id\":\"{n}\",\"object\":\"model\"}}");
-        let c = Conf { host: "127.0.0.1".into(), port, keys: vec!["abc".into()], page: true, idle: Duration::ZERO, models: vec![m("a"), m("b-1")], args: vec![vec![], vec![]], second: "b-1", paint: None };
+        let c = Conf { host: "127.0.0.1".into(), port, keys: vec!["abc".into()], page: true, idle: Duration::ZERO, models: vec![m("a"), m("b-1")], args: vec![vec![], vec![]], second: "b-1", paint: None, song: None };
         let g = Arc::new(Gate { c, kid: Mutex::new(None), busy: AtomicUsize::new(0), last: Mutex::new(Instant::now()) });
         let is = |t: &str| g.which(&J::parse(t).unwrap());
         assert_eq!([is("{}"), is(r#"{"model":"a"}"#), is(r#"{"model":"B-1"}"#), is(r#"{"model":"b"}"#)], [0, 0, 1, 0]);
@@ -498,7 +611,7 @@ mod tests {
     fn no_page() {
         let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = l.local_addr().unwrap().port();
-        let c = Conf { host: "127.0.0.1".into(), port, keys: vec!["abc".into()], page: false, idle: Duration::ZERO, models: vec!["{\"object\":\"model\"}".into()], args: vec![vec![]], second: "", paint: None };
+        let c = Conf { host: "127.0.0.1".into(), port, keys: vec!["abc".into()], page: false, idle: Duration::ZERO, models: vec!["{\"object\":\"model\"}".into()], args: vec![vec![]], second: "", paint: None, song: None };
         let g = Arc::new(Gate { c, kid: Mutex::new(None), busy: AtomicUsize::new(0), last: Mutex::new(Instant::now()) });
         std::thread::spawn(move || for s in l.incoming().flatten() { let _ = conn(&g, s); });
         let code = |t: &str| ask(port, t)[9..12].to_string();
