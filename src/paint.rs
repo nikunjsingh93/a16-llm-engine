@@ -365,6 +365,10 @@ impl Drop for Temp {
         }
     }
 }
+/// Whether a program's line says that the card's memory is used up (ggml's words, with Vulkan and with CUDA).
+fn full(l: &str) -> bool {
+    l.contains("ErrorOutOfDeviceMemory") || l.contains("CUDA out of memory") || l.contains("CUDA_ERROR_OUT_OF_MEMORY")
+}
 type Steps = Option<(usize, usize)>;
 /// Runs a program that makes `what` ("the picture") in the file `part`, to its end; `count` finds the steps in its lines. It is stopped `most` minutes
 /// after `t`. Ok(false): nobody waits any more.
@@ -392,12 +396,13 @@ pub fn run(mut p: Command, what: &str, most: u64, part: &Path, t: Instant, count
         });
     }
     drop(tx);
-    let (mut tail, mut heard) = (VecDeque::new(), Instant::now());
+    let (mut tail, mut heard, mut no_room) = (VecDeque::new(), Instant::now(), false);
     loop {
         let mut now = None;
         match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(l) => {
                 now = count(&l);
+                no_room |= full(&l);
                 if tail.len() == 12 { tail.pop_front(); }
                 tail.push_back(l);
             }
@@ -418,7 +423,9 @@ pub fn run(mut p: Command, what: &str, most: u64, part: &Path, t: Instant, count
     if !e.success() || !part.is_file() {
         println!("{name} ended with {e}:");
         tail.iter().for_each(|l| println!("  {l}"));
-        return Err(format!("{what} could not be made: see the launcher's log"));
+        // (they also say so of memory that they can do without, but then they do not fail)
+        let why = if no_room { "the graphics card has too little free memory. Another model may be using it: wait until that one is unloaded, then ask again" } else { "see the launcher's log" };
+        return Err(format!("{what} could not be made: {why}"));
     }
     Ok(true)
 }
@@ -629,6 +636,7 @@ mod tests {
         assert_eq!([grown(Up::Side(7680), (4000, 3000)), grown(Up::Size(1536), (1248, 832))], [(7680, 5760), (1888, 1259)]);
         assert_eq!(step("  |=====>      | 3/4 -  13.72s/it - ETA 00:12\u{1b}[K"), Some((3, 4)));
         assert_eq!(step("[I] sample completed in 3/4"), None);
+        assert!(full("ggml_vulkan: vk::Device::allocateMemory: ErrorOutOfDeviceMemory") && !full("[Store] Unload LM (1879.2 MB)"));
         assert_eq!(link(&format!("a http://h/images/{ID}.png b")).as_deref(), Some(ID));
         assert_eq!(link("http://h/images/../../etc.png"), None);
     }

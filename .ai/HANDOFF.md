@@ -16,22 +16,29 @@ reading (branch `radeon`, merged).
 
 The version for Linux laptops with a 4 GB NVIDIA card is in `main` too (merged 2026-12-14). On the owner's ThinkPad P1 it runs at boot as the user
 service `a16`, in place of a llama.cpp launcher (`models-launcher`, disabled), with its settings in a file outside the repository. The Dell runs it the same way.
-Their launchers also make, edit and enlarge pictures on request (FLUX.2 Klein, FLUX.3 Klein, Z-Image-Turbo, Real-ESRGAN); the Dell's makes songs too (ACE-Step 1.5).
+Their launchers also make, edit and enlarge pictures on request (FLUX.2 Klein, FLUX.3 Klein, Z-Image-Turbo, Real-ESRGAN), and songs (ACE-Step 1.5).
 
 Since 2026-12-23 both laptops together run Mistral 5 Nano (MXFP4, 92k of context, drafts, pictures). It is in the Dell's launcher beside Qwen4, on the same port; the ThinkPad's part is the
-user service `a16-nano`. One model at a time: each laptop answers 503 for Qwen4 while Nano has its memory. Both need the same build of `a16`. The ThinkPad's own `a16` service (Qwen4) still runs the build
-of 2026-12-22.
+user service `a16-nano`. One model at a time: each laptop answers 503 for Qwen4 while Nano has its memory. Both need the same build of `a16`. The ThinkPad's own `a16` service (Qwen4)
+runs the Dell's build of 2026-12-24, with songs; its `a16-nano` the one before that (they fit).
 
 ## Recently Completed
 
+- 2026-12-24: **songs on the ThinkPad too** (asked for). The Dell's models and programs copied over the cable (checksums right; the same card and kind of processor, so nothing was built), into `ACE-Step-1.5`
+  beside the other models, the programs in its `engine`. The launcher is the Dell's file (before: `a16.before-songs`, `a16-settings.txt.before-songs`); songs are kept in `Music/a16`.
+  Checked there by real requests: 0:30 without a singer in 53 s the first time and 35 s the second (Dell: 20), 1:30 sung in 59 s, 1 min 45 s with the writing, over the network; most of the card used 2,959 MiB (the 0:30 song).
+  Qwen4 gives the same 145 tokens as with the build of 2026-12-22, at the same speed (20.9 and 20.4 tok/s); a picture at 512 in 21 s; Nano from the Dell. How the songs sound was not checked.
+  **While Nano is loaded, a song or a picture asked of the ThinkPad fails**, since its launcher does not know of `a16-nano`. Nano goes on answering. Asked of the Dell it works, as that launcher unloads Nano.
+  Since the same evening the reply says why ("the graphics card has too little free memory. Another model may be using it ..."; `full` and `run` in `paint.rs`), on both laptops (before: `a16.before-message`).
+  Checked: 28 tests on Windows; with Nano loaded, a song and a picture on the ThinkPad give the message; then a song on the Dell unloaded Nano, and one on the ThinkPad worked.
 - 2026-12-24: **songs through the launcher** (asked for: "add song requests for backend", in the same launcher). New: `src/song.rs`. Changed: `src/gate.rs` (`sing`, `written`, `Own`: the reply that pictures and songs share,
   `GET /audio/`), `paint.rs` (`run`, `Temp`, `random` are shared; pictures as before), `main.rs` and `settings-nvidia.txt` (`acestep`, `ace`, `acedevice`, `songs`), README, AGENTS, PROJECT ("Songs through the launcher": format,
-  phrases, times). The engine writes the words, ACE-Step sings them. Installed on the Dell (before: `a16.before-songs`, `a16-settings.before-songs.txt`); songs are kept in `Music/a16` there. Not on the ThinkPad.
+  phrases, times). The engine writes the words, ACE-Step sings them. Installed on the Dell (before: `a16.before-songs`, `a16-settings.before-songs.txt`); songs are kept in `Music/a16` there.
   Checked: 28 tests on Windows, the 15 of `song`, `gate` and `paint` on the Dell. There, by real requests: an instrumental of 0:30, sung songs of 3:40 and (Hindi, over the network, not streamed) 2:10 in 1 min 42 s
   with the writing, one with its words given, "make it faster ... 1 minute" after a song, a client that left (nothing stayed behind), the MP3 over HTTP. After installing: a Qwen4 chat, a picture at 512, a Nano chat with both
   laptops (`HELLO` did not change, so the ThinkPad's build still fits).
   **Not checked: how the songs sound, and whether the words are sung as written.** No speech recogniser was at hand, and `ace-understand` is no judge (it heard Norwegian in an English song). `accuracy.sh` was not run: nothing of the engine changed.
-  Known: after a song, a message that begins with "make", "add", "change" and the like counts as a change to it (pictures do the same). Next: JoltDesk's player (its text was given to the owner), then the ThinkPad if asked for.
+  Known: after a song, a message that begins with "make", "add", "change" and the like counts as a change to it (pictures do the same). Next: JoltDesk's player (its text was given to the owner).
 - 2026-12-24: **a song made on the Dell: a trial of ACE-Step 1.5, outside the engine** (asked for). No code of this project changed; launcher, settings and services as they were.
   On the Dell: acestep.cpp (MIT, commit dea01b4) in `~/build/acestep.cpp`, built with Vulkan (its compiler `glslc`, unpacked from Ubuntu's packages without installing, in `~/build/acestep-tools`);
   the models (MIT, 5.65 GB, checksums right) in `ACE-Step-1.5` beside the others: turbo Q8_0, song planner 1.7B Q8_0, text encoder, decoder. The test with its logs: `~/build/acestep-test` (`run.sh`).
