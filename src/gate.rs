@@ -481,7 +481,7 @@ fn sing(g: &Gate, w: TcpStream, c: &song::Conf, q: &song::Want, at: &str, stream
     let mut o = Own::new(w, stream, if writes { "Writing the song.\n" } else { "Making the song.\n" })?;
     let mut words = String::new();
     if writes {
-        let r = g.up(which, &o.w).and_then(|(port, _busy)| written(port, &q.ask(), &mut || o.tell(None)));
+        let r = g.up(which, &o.w).and_then(|(port, _busy)| written(port, &q.ask(c.most()), &mut || o.tell(None)));
         match r {
             Ok(Some(t)) => words = t,
             Ok(None) => return Ok(()),

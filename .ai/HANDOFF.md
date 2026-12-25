@@ -16,14 +16,24 @@ reading (branch `radeon`, merged).
 
 The version for Linux laptops with a 4 GB NVIDIA card is in `main` too (merged 2026-12-14). On the owner's ThinkPad P1 it runs at boot as the user
 service `a16`, in place of a llama.cpp launcher (`models-launcher`, disabled), with its settings in a file outside the repository. The Dell runs it the same way.
-Their launchers also make, edit and enlarge pictures on request (FLUX.2 Klein, FLUX.3 Klein, Z-Image-Turbo, Real-ESRGAN), and songs (ACE-Step 1.5).
+Their launchers also make, edit and enlarge pictures on request (FLUX.2 Klein, FLUX.3 Klein, Z-Image-Turbo, Real-ESRGAN), and songs (ACE-Step 1.5, since 2026-12-25 its larger XL Turbo on both, and the 2B model for longer songs).
 
 Since 2026-12-23 both laptops together run Mistral 5 Nano (MXFP4, 92k of context, drafts, pictures). It is in the Dell's launcher beside Qwen4, on the same port; the ThinkPad's part is the
 user service `a16-nano`. One model at a time: each laptop answers 503 for Qwen4 while Nano has its memory. Both need the same build of `a16`. The ThinkPad's own `a16` service (Qwen4)
-runs the Dell's build of 2026-12-24, with songs; its `a16-nano` and the Dell have the one of 2026-12-25.
+and the Dell's run the launcher build with longer songs (2026-12-25); `a16-nano` has the build before it, with the same Nano.
 
 ## Recently Completed
 
+- 2026-12-25: **longer songs with the smaller model, up to 10 minutes; the style is kept when the words are sent** (asked for). Changed: `src/song.rs` (`Conf::long`, `pick`, `longer`, `length`, `style`, `asked`),
+  `gate.rs` (one line), `main.rs` (settings `acelong`, a folder, and `acefit`, seconds), `settings-nvidia.txt`, README, PROJECT. XL makes songs up to `acefit` (Dell 240, ThinkPad 225), the 2B model the longer ones and every
+  "longer song". Installed as the launcher on both (before: `a16.before-longer`, `a16-settings.before-longer.txt`); the ThinkPad's `a16-nano` was left as it was (the same `HELLO`).
+  Checked: 30 tests on Windows, the 12 of song and gate on the Dell. By real requests: own words 4:00 with XL on the Dell (style, 96 BPM and G major kept) and with the 2B model on the ThinkPad, "a longer song" 6:00 there,
+  "make it longer" streamed on the Dell (6:00, 238 s in all), Nano on both, Qwen4 on both, a picture on the Dell. JoltDesk 0.20.0 needs no change: its own `fetchSong` took both songs of 6:00 (8.6 MB; it takes 30).
+  Not checked: how the long songs sound; 10:00 was made with the programs alone, not through the launcher. The engine did not change, so `accuracy.sh` was not run.
+- 2026-12-25: **songs with ACE-Step 1.5 XL Turbo (Q5_K_M) on both laptops** (the owner compared it with the 2B model and Q4_K_M, and chose it). No code changed: `acestep` in both settings files now names the folder
+  `ACE-Step-1.5-XL` (the XL transformer, and links to the other three files in `ACE-Step-1.5`); before: `a16-settings.before-xl.txt`. Q4_K_M is kept in `ACE-Step-1.5-XL-4bit`. Both launchers restarted.
+  Checked through the launchers: Dell 4:00 in 191 and 208 s, ThinkPad 3:30 in 207 s (the words before that not counted). Times and memory: PROJECT.md, "Songs through the launcher".
+  Then a song of 4:00 did not fit on the ThinkPad with XL, and words sent in the message lost their style to the planner: both solved by the next change.
 - 2026-12-25: **Nano reads long prompts about twice as fast** (asked for, after a look at strata-c2-lite). Up to 2,048 tokens go through a layer together, so each expert is sent to a card once for all of them; and new kernels
   for the experts and the dense product. Changed: `src/gpu/pair.rs` (`long`), `cuda.rs` (`Lane`), `nano.cu`, `nano.ptx`, `src/gpu/nano.rs`, `src/nano.rs`, `nanochat.rs`. How: PROJECT.md, "On two laptops"; times and what
   did not help: FINDINGS. The two computers' version changed (`HELLO`), so both need the same build. Installed on both (before: `a16.before-wide`).

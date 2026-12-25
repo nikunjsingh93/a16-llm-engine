@@ -101,19 +101,28 @@ Without the setting, "make it 2k" has Klein redraw it: 342 s, 1808 x 1200, and t
 Steps count only between `sampling started` and `sample completed`: the decoder's tiles are printed the same way, and may be 16 too.
 `sd-cli` ends a step's line with ESC[K and sends the line break only with the next step.
 
-**Songs through the launcher** (asked for on 2026-12-24; `src/song.rs`, `sing` in `src/gate.rs`; off unless `acestep` is set, with `ace`, `acedevice`, `songs`). Asked for with fixed phrases, as
+**Songs through the launcher** (asked for on 2026-12-24; `src/song.rs`, `sing` in `src/gate.rs`; off unless `acestep` is set, with `ace`, `acedevice`, `songs`, `acelong`, `acefit`). Asked for with fixed phrases, as
 pictures are (`want`; a picture is looked for first). "Write a song" is left to the engine: its words alone may be meant. Four ways:
 - a song: the engine (the model the request names) writes title, style, language, tempo, key and words (`ask`, `sheet`), then is unloaded, and `ace-lm` and `ace-synth` run one after the other;
 - music, a tune, "instrumental", "no vocals": no engine, `lyrics` is `[Instrumental]`, 2 minutes unless a length is named;
-- words in the message (after a line ending in "lyrics:", or from the first `[Verse]` on): no engine, the planner fills out the style;
+- words in the message (after a line ending in "lyrics:", or from the first `[Verse]` on): no engine. A style of eight words or more is kept, with "96 BPM" and "G major" if they are in it; a shorter one is filled out by the planner, which may change it;
 - "make it slower" right after a song: the engine rewrites the last reply. It is a new recording, not the same one changed.
+
+**Two models** (2026-12-25): `acestep` makes songs up to `acefit` seconds (225), the smaller one in `acelong` the longer ones, up to 10 minutes (`LONGEST`; without `acelong` 4 is the most, `MOST`). "A longer song", "a long song", "make it
+longer" and "extend it" always go to the smaller one: 6 minutes, or half as long again as the last song if that is more, unless a length is named. On the laptops: XL Turbo Q5_K_M (Dell `acefit = 240`, ThinkPad 225, as 4:00 does not
+fit there), and the 2B Turbo Q8_0. The reply says which: `ACE-Step 1.5 XL, ...` or `ACE-Step 1.5, ...`. The engine writes at most 17 parts (68 lines). ACE-Step only sings: speech is not made.
 
 Reply: `[song](<host>/audio/<32 hex>.mp3)`, then `ACE-Step 1.5, 1:30, 57 s`, `**title**`, `Style: ...`, `Tempo: 96, G major`, the words (two spaces at each line's end). Thinking: `Writing the song.`, `Making the song.`,
 `Step 3 of 10, about 45 s left` (tenths of the work; numbers may be skipped). `GET /audio/<id>.mp3` needs no key and answers with the whole file (no ranges). JoltDesk is to rely on this.
 Why the engine writes: ACE-Step's own planner (1.7B) ignored the request (`lm_mode` inspire: a dog in the snow came out in Russian, a lost truck in French about one Nicolas). Asked for a number of lines, Qwen4 wrote twice as
-many; it keeps to named parts of four lines. Length without a wish: 5 s a line and 10 more, 45 s to 4 minutes (`MOST`; longer was not tried).
+many; it keeps to named parts of four lines. Length without a wish: 5 s a line and 10 more, at least 45 s.
 Measured (T2000, Vulkan, Q8_0): 30 s of song in 20 s, 1:00 in 36, 1:30 in 57, 3:40 in 114; the words before that take 40 to 45 s with loading. `--max-seq 4096` in place of 8,192: 3.0 GB of the card for the planner, not 3.7, and
 48 codes a second, not 40. `ace-understand` needs `--vae-chunk 256 --max-seq 5120` on 4 GB.
+XL Turbo (2026-12-25; on both laptops, Q5_K_M), sound only, on the Dell: 1:30 in 64 s (Q4_K_M 50, the 2B model 31), 4:00 in 150 s (135, 81). Most of the card used, 5-bit: 3,149 MiB at 1:30, 3,482 at 3:00, 3,595 at 3:30, 3,707 at
+4:00; 4-bit at 4:00 3,268. The driver keeps 380 of the 4,096 for itself, so about 3,710 are there. Over that Vulkan does not fail: it uses system memory, and a step takes ten times as long. On the ThinkPad a stopped
+`ace-synth` can hold the card for 15 s and more (over a minute after such a spill): wait until it is empty before measuring again. A folder may hold one transformer only: the programs take the first they find.
+The 2B model at 6:00: 182 s on the Dell, 199 s on the ThinkPad; 8:00 in 279 s (2,958 MiB, planner 3,039); 10:00 in 323 s (3,248 MiB, planner 3,282 with `--max-seq 5120`; the launcher gives 6144 past 4 minutes, as 4096 is too
+little for 3,100 and the words).
 
 **Local Image Studio**, the owner's image app that uses `a16 draw`, is in its own public repository,
 `nikunjsingh93/local-image-studio` (since 2026-12-15): `studio.py` (the server, its sd-cli scripts), `assets/` (the page, the

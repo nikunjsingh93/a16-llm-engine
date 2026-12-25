@@ -4,13 +4,15 @@
 use crate::chat::{self, NOTE};
 use crate::json::{J, obj, s};
 use crate::paint::{self, Made, Temp, random, run};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
 pub struct Conf {
     /// the folder with ACE-Step's four .gguf files
     pub models: PathBuf,
+    /// the longest song it makes, in seconds, and the folder of a smaller one for those that are longer: they need more of the card's memory
+    pub long: Option<(usize, PathBuf)>,
     /// the folder with the programs ace-lm and ace-synth
     pub ace: PathBuf,
     /// ggml's name for the card (Vulkan1); none: their own choice
@@ -24,19 +26,37 @@ impl Conf {
         for p in ["ace-lm", "ace-synth"] {
             if !self.program(p).is_file() { return Err(format!("no program at {}", self.program(p).display())) }
         }
-        let d = std::fs::read_dir(&self.models).map_err(|e| format!("{}: {e}", self.models.display()))?;
-        let n = d.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "gguf")).count();
-        if n < 4 { Err(format!("{}: ACE-Step has four .gguf files (planner, text encoder, transformer, decoder), and {n} are there", self.models.display())) } else { Ok(()) }
+        for d in std::iter::once(&self.models).chain(self.long.as_ref().map(|l| &l.1)) {
+            let n = files(d).map_err(|e| format!("{}: {e}", d.display()))?.len();
+            if n < 4 { return Err(format!("{}: ACE-Step has four .gguf files (planner, text encoder, transformer, decoder), and {n} are there", d.display())) }
+        }
+        Ok(())
+    }
+    /// The longest song that can be asked for.
+    pub fn most(&self) -> usize {
+        if self.long.is_some() { LONGEST } else { MOST }
+    }
+    /// The model for a song of so many seconds; "a longer song" is for the smaller one whatever its length.
+    fn pick(&self, n: usize, longer: bool) -> &Path {
+        self.long.as_ref().filter(|l| longer || n > l.0).map_or(&self.models, |l| &l.1)
     }
     fn program(&self, p: &str) -> PathBuf {
         self.ace.join(format!("{p}{}", std::env::consts::EXE_SUFFIX))
     }
-    fn command(&self, p: &str, request: &std::path::Path) -> Command {
+    fn command(&self, p: &str, models: &Path, request: &Path) -> Command {
         let mut c = Command::new(self.program(p));
-        c.env("LD_LIBRARY_PATH", &self.ace).arg("--models").arg(&self.models).arg("--request").arg(request);
+        c.env("LD_LIBRARY_PATH", &self.ace).arg("--models").arg(models).arg("--request").arg(request);
         if let Some(d) = &self.device { c.arg("--device").arg(d); }
         c
     }
+}
+fn files(d: &Path) -> std::io::Result<Vec<PathBuf>> {
+    Ok(std::fs::read_dir(d)?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "gguf")).collect())
+}
+/// Its name in the reply.
+fn name(d: &Path) -> &'static str {
+    let xl = files(d).unwrap_or_default().iter().any(|p| p.file_name().is_some_and(|f| f.to_string_lossy().contains("-xl-")));
+    if xl { "ACE-Step 1.5 XL" } else { "ACE-Step 1.5" }
 }
 
 /// What a message asks for.
@@ -50,6 +70,8 @@ pub struct Want {
     pub plain: bool,
     /// seconds
     pub long: Option<usize>,
+    /// "a longer song", "make it longer": the smaller model makes it
+    pub longer: bool,
     /// the reply with the song that this one is to change
     pub from: Option<String>,
 }
@@ -68,6 +90,9 @@ const PLAIN: &str = "[Instrumental]";
 /// The shortest and the longest song, in seconds. (Four minutes take 3.0 GB of the card; longer ones were not tried.)
 const LEAST: usize = 15;
 const MOST: usize = 240;
+/// The longest with a smaller model for long ones, and how long "a longer song" is.
+const LONGEST: usize = 600;
+const LONGER: usize = 360;
 const MINUTES: u64 = 20;
 /// ("write a song" is not here: its words alone may be meant)
 const MAKE: [&str; 9] = ["create", "generate", "make", "compose", "produce", "record", "sing", "play", "give"];
@@ -117,6 +142,14 @@ fn long(w: &[String]) -> Option<usize> {
         (i < end || i == end + 1 && after.is_none_or(|x| x == "long") || matches!(after, None | Some("long"))).then_some(x.round() as usize)
     })
 }
+/// "a longer song", "a long song about ...", "make it longer", "extend it": but not "a song about a long road".
+fn longer(w: &[String], edit: bool) -> bool {
+    let is = |x: &String| ["long", "longer", "extended", "lengthy"].contains(&x.as_str());
+    let end = w.iter().position(|x| ["about", "called", "titled", "named"].contains(&x.as_str())).unwrap_or(w.len());
+    let song = w[..end].iter().position(|x| NOUNS.contains(&x.as_str())).unwrap_or(0);
+    // (and at the end: "a song about snow, longer", "..., make it longer")
+    w[..song].iter().any(is) || w[..end].iter().chain(w.last()).any(|x| x == "longer") || edit && w[..end].iter().any(|x| x == "extend")
+}
 /// Splits a message into what it asks for and the words to sing: what follows "Lyrics:", or begins with a line like "[Verse 1]".
 fn split(t: &str) -> (&str, Option<String>) {
     let mut at = 0;
@@ -146,7 +179,7 @@ pub fn want(msgs: &[J]) -> Option<Want> {
     let at = l.iter().position(|w| !POLITE.contains(&w.as_str()))?;
     let has = |v: &[&str]| l.iter().any(|w| v.contains(&w.as_str()));
     let none = l.windows(2).any(|w| matches!(w[0].as_str(), "no" | "without") && ["vocals", "vocal", "singing", "lyrics", "words", "voice", "voices", "singer"].contains(&w[1].as_str()));
-    let o = |plain: bool, from| Want { text: head.into(), lyrics: lyrics.clone(), plain: plain && lyrics.is_none(), long: long(&l), from };
+    let o = |plain: bool, from: Option<String>| Want { text: head.into(), lyrics: lyrics.clone(), plain: plain && lyrics.is_none(), long: long(&l), longer: longer(&l, from.is_some()), from };
     if MAKE.contains(&l[at].as_str()) {
         let mut i = at + 1;
         while l.get(i).is_some_and(|w| w == "me" || w == "us") { i += 1; }
@@ -176,11 +209,26 @@ impl Want {
     pub fn writes(&self) -> bool {
         self.from.is_some() || !self.plain && self.lyrics.is_none()
     }
-    /// The request for it, to the engine's own address.
-    pub fn ask(&self) -> J {
+    /// The length asked for, in seconds: "longer" is six minutes, or half as long again as the last song if that is more.
+    fn length(&self) -> Option<usize> {
+        let last = self.from.as_deref().and_then(|t| {
+            let (m, s) = t.lines().find(|l| l.starts_with("ACE-Step"))?.split(", ").nth(1)?.split_once(':')?;
+            Some(m.parse::<usize>().ok()? * 60 + s.parse::<usize>().ok()?)
+        });
+        self.long.or(self.longer.then(|| LONGER.max(last.unwrap_or(0) * 3 / 2)))
+    }
+    /// The request for it, to the engine's own address. `most`: the longest song, in seconds.
+    pub fn ask(&self, most: usize) -> J {
         // (asked for a number of lines, the model writes twice as many; it keeps to parts that are named)
-        let parts = ["[Verse 1]", "[Chorus]", "[Verse 2]", "[Chorus]", "[Bridge]", "[Chorus]", "[Verse 3]", "[Chorus]", "[Outro]"];
-        let n = self.long.map_or(6, |n| (n.clamp(LEAST, MOST).saturating_sub(10) + 10) / 20).clamp(1, parts.len());
+        let mut parts: Vec<String> = ["[Verse 1]", "[Chorus]", "[Verse 2]", "[Chorus]", "[Bridge]", "[Chorus]", "[Verse 3]", "[Chorus]"].map(String::from).into();
+        // (68 lines at most: in longer songs the music has more room; an odd number ends with a chorus and the outro)
+        let n = self.length().map_or(6, |n| n.clamp(LEAST, most) / 20).clamp(1, 17);
+        let n = if n > 9 { (n - 1) | 1 } else { n };
+        for i in 4..9 { parts.extend([format!("[Verse {i}]"), "[Chorus]".into()]) }
+        if n > 8 {
+            parts.truncate(n - 1);
+            parts.push("[Outro]".into());
+        }
         let parts = parts[..n].join(", ");
         let how = format!(
             "You write songs for a music model. Reply with these lines and nothing else:\n\
@@ -201,7 +249,7 @@ impl Want {
             Some(t) => {
                 let new = self.lyrics.as_ref().map_or(String::new(), |l| format!("\n{l}"));
                 // (told to keep the rest, it keeps every line, and a minute has no room for forty)
-                let keep = match self.long {
+                let keep = match self.length() {
                     Some(_) => format!("Cut or extend its lyrics to exactly these parts of four lines each, and drop all other lines: {parts}."),
                     None => "Keep the rest as it is, with the same parts and lines unless the change is about them.".into(),
                 };
@@ -212,7 +260,7 @@ impl Want {
         let m = |r: &str, t: &str| obj([("role", s(r)), ("content", s(t))]);
         obj([
             ("messages", J::Arr(vec![m("system", &how), m("user", &ask)])),
-            ("max_tokens", J::Num(1600.0)),
+            ("max_tokens", J::Num(if n > 9 { 4000.0 } else { 1600.0 })),
             ("temperature", J::Num(0.8)),
             ("reasoning_effort", s("none")),
             ("chat_template_kwargs", obj([("enable_thinking", J::Bool(false))])),
@@ -222,7 +270,8 @@ impl Want {
     pub fn sheet(&self, reply: &str) -> Result<Sheet, String> {
         if !self.writes() {
             let lyrics = self.lyrics.clone().unwrap_or(PLAIN.into());
-            return Ok(Sheet { style: self.text.clone(), lyrics, ..Sheet::default() });
+            let (bpm, key) = asked(&self.text);
+            return Ok(Sheet { style: self.style().unwrap_or(&self.text).into(), lyrics, bpm, key, ..Sheet::default() });
         }
         let (mut o, mut rest) = (Sheet::default(), None);
         let mut at = 0;
@@ -246,20 +295,42 @@ impl Want {
         }
         // (a wrong word here would only confuse the planner, which can choose for itself)
         if o.language.len() != 2 || !o.language.bytes().all(|c| c.is_ascii_lowercase()) { o.language.clear() }
-        let (note, mode) = o.key.split_once(' ').unwrap_or(("", ""));
-        let good = matches!(note.as_bytes(), [b'A'..=b'G'] | [b'A'..=b'G', b'#' | b'b']) && matches!(mode, "major" | "minor");
-        if !good { o.key.clear() }
+        if !o.key.split_once(' ').is_some_and(|(a, b)| note(a) && matches!(b, "major" | "minor")) { o.key.clear() }
         if !["2", "3", "4", "6"].contains(&o.time.as_str()) { o.time.clear() }
         o.lyrics = rest.unwrap_or_default().trim().trim_matches('`').trim().to_string();
         if self.plain { o.lyrics = PLAIN.into() }
         if o.lyrics.is_empty() || o.style.is_empty() { return Err("the model wrote no usable lyrics: ask again, or send the lyrics yourself after a line \"Lyrics:\"".into()) }
         Ok(o)
     }
-    /// How long the song is to be: as asked, else as its words need.
-    fn seconds(&self, lyrics: &str) -> usize {
-        let sung = lyrics.lines().filter(|l| !l.trim().is_empty() && !l.trim().starts_with('[')).count();
-        self.long.unwrap_or(if sung == 0 { 120 } else { (sung * 5 + 10).max(45) }).clamp(LEAST, MOST)
+    /// The style in a message that has the words too, if it says enough to be kept as it is: the planner would replace it.
+    fn style(&self) -> Option<&str> {
+        let t = self.text.trim();
+        // (without the line "Lyrics:")
+        let t = match t.rsplit_once('\n') {
+            Some((a, b)) if b.trim_end().ends_with(':') && b.split_whitespace().count() < 5 => a.trim(),
+            _ => t,
+        };
+        // ("Make a 3 minute song: warm indie pop, ...")
+        let t = t.split_once(':').filter(|(a, b)| a.split_whitespace().count() < 9 && b.split_whitespace().count() > 3).map_or(t, |x| x.1.trim());
+        (self.lyrics.is_some() && t.split_whitespace().count() >= 8).then_some(t)
     }
+    /// How long the song is to be: as asked, else as its words need.
+    fn seconds(&self, lyrics: &str, most: usize) -> usize {
+        let sung = lyrics.lines().filter(|l| !l.trim().is_empty() && !l.trim().starts_with('[')).count();
+        self.length().unwrap_or(if sung == 0 { 120 } else { (sung * 5 + 10).max(45) }).clamp(LEAST, most)
+    }
+}
+/// A tempo and a key named in a message: "96 BPM", "G major"
+fn asked(t: &str) -> (usize, String) {
+    let w: Vec<&str> = t.split_whitespace().map(|x| x.trim_matches(|c: char| ",.;:!?()".contains(c))).collect();
+    let two = |f: &dyn Fn(&str, &str) -> bool| w.windows(2).find(|p| f(p[0], p[1])).map(|p| (p[0], p[1]));
+    let bpm = two(&|a, b| b.eq_ignore_ascii_case("bpm") && a.parse::<usize>().is_ok_and(|x| (40..=220).contains(&x))).map_or(0, |x| x.0.parse().unwrap());
+    let key = two(&|a, b| note(a) && ["major", "minor"].contains(&b.to_lowercase().as_str())).map_or(String::new(), |x| format!("{} {}", x.0, x.1.to_lowercase()));
+    (bpm, key)
+}
+/// A, F#, Bb
+fn note(t: &str) -> bool {
+    matches!(t.as_bytes(), [b'A'..=b'G'] | [b'A'..=b'G', b'#' | b'b'])
 }
 /// A reply without its link: the style and the words.
 fn song_of(t: &str) -> String {
@@ -287,14 +358,15 @@ pub fn make(c: &Conf, q: &Want, o: &mut Sheet, tell: &mut dyn FnMut(Option<(usiz
     // (each program adds a number to the name of what it reads)
     let (first, plan, sound) = (at(".json"), at("0.json"), at("00.mp3"));
     let _temp = Temp(vec![first.clone(), plan.clone(), sound.clone()]);
-    let n = q.seconds(&o.lyrics);
+    let n = q.seconds(&o.lyrics, c.most());
+    let models = c.pick(n, q.longer);
     let mut j = vec![
         ("caption", s(&o.style)),
         ("lyrics", s(&o.lyrics)),
         ("duration", J::Num(n as f64)),
         ("seed", J::Num((random() % 1_000_000_000) as f64)),
-        // the engine's style stays as it is; a short message is better filled out
-        ("use_cot_caption", J::Bool(!q.writes())),
+        // the engine's style stays as it is, and one that was sent with the words; a short message is better filled out
+        ("use_cot_caption", J::Bool(!q.writes() && q.style().is_none())),
         ("output_format", s("mp3")),
         ("mp3_bitrate", J::Num(192.0)),
     ];
@@ -321,9 +393,9 @@ pub fn make(c: &Conf, q: &Want, o: &mut Sheet, tell: &mut dyn FnMut(Option<(usiz
             tell(Some((k, STEPS, t.elapsed().as_secs_f64() * (1.0 - f) / f)))
         })
     };
-    let mut p = c.command("ace-lm", &first);
-    // (its room for 8,192 tokens would take 0.9 GB more of the card, and four minutes are 1,200)
-    p.args(["--max-seq", "4096"]);
+    let mut p = c.command("ace-lm", models, &first);
+    // (its room for 8,192 tokens would take 0.9 GB more of the card; five for each second, and the words)
+    p.args(["--max-seq", if n > MOST { "6144" } else { "4096" }]);
     if !both(p, &plan)? { return Ok(None) }
     // (what was left to the planner)
     if let Some(j) = std::fs::read_to_string(&plan).ok().and_then(|t| J::parse(&t)) {
@@ -331,11 +403,11 @@ pub fn make(c: &Conf, q: &Want, o: &mut Sheet, tell: &mut dyn FnMut(Option<(usiz
         if let Some(x) = j.get("bpm").num() { o.bpm = x as usize }
         if let Some(x) = j.get("keyscale").str() { o.key = x.into() }
     }
-    let mut p = c.command("ace-synth", &plan);
+    let mut p = c.command("ace-synth", models, &plan);
     p.args(["--vae-chunk", "512"]);
     if !both(p, &sound)? { return Ok(None) }
     std::fs::rename(&sound, at(".mp3")).map_err(|e| e.to_string())?;
-    let about = format!("ACE-Step 1.5, {}:{:02}, {:.0} s", n / 60, n % 60, t.elapsed().as_secs_f64());
+    let about = format!("{}, {}:{:02}, {:.0} s", name(models), n / 60, n % 60, t.elapsed().as_secs_f64());
     println!("made a song: {about}");
     Ok(Some(Made { id, about }))
 }
@@ -395,7 +467,45 @@ mod tests {
         let x = ask("Create a rock song.\n\n[Verse 1]\nOne\n[Chorus]\nTwo").unwrap();
         assert_eq!((x.text.as_str(), x.lyrics.as_deref()), ("Create a rock song.", Some("[Verse 1]\nOne\n[Chorus]\nTwo")));
         let o = x.sheet("").unwrap();
-        assert_eq!((o.style.as_str(), o.lyrics.as_str(), x.seconds(&o.lyrics)), ("Create a rock song.", "[Verse 1]\nOne\n[Chorus]\nTwo", 45));
+        assert_eq!((o.style.as_str(), o.lyrics.as_str(), x.seconds(&o.lyrics, MOST)), ("Create a rock song.", "[Verse 1]\nOne\n[Chorus]\nTwo", 45));
+    }
+    #[test]
+    fn longer_songs() {
+        for t in [
+            "make a longer song about snow", "make a long song", "Make me a long, sad country song about losing a truck", "make an extended lullaby", "make a song about snow, longer", "create a rock song, longer please",
+        ] {
+            let x = ask(t).unwrap_or_else(|| panic!("{t}"));
+            assert_eq!((x.longer, x.length(), x.seconds("a", LONGEST), x.seconds("a", MOST)), (true, Some(LONGER), LONGER, MOST), "{t}");
+        }
+        for t in ["make a song about a long road", "make a song called Long Way Home", "make a song about snow", "make a song about cats, 3 minutes long", "make a 2 minute song", "make a song with long guitar solos"] {
+            assert!(!ask(t).unwrap().longer, "{t}");
+        }
+        let x = ask("make a longer song about snow, 5 minutes").unwrap();
+        assert_eq!((x.longer, x.length()), (true, Some(300)));
+        // (after one of 1:30, and after one of 5:00)
+        let x = after("make it longer").unwrap();
+        assert_eq!((x.longer, x.length()), (true, Some(LONGER)));
+        assert_eq!(after("extend it").unwrap().length(), Some(LONGER));
+        assert_eq!(after("make it slower").unwrap().length(), None);
+        assert_eq!(Want { from: Some("x\n\nACE-Step 1.5 XL, 5:00, 99 s\n\nStyle: y".into()), ..x }.length(), Some(450));
+        let mut c = Conf { models: "a".into(), long: None, ace: "p".into(), device: None, out: "o".into() };
+        assert_eq!((c.most(), c.pick(240, true)), (MOST, Path::new("a")));
+        c.long = Some((225, "b".into()));
+        assert_eq!((c.most(), c.pick(225, false), c.pick(226, false), c.pick(60, true)), (LONGEST, Path::new("a"), Path::new("b"), Path::new("b")));
+    }
+    #[test]
+    fn keeps_the_style_sent_with_the_words() {
+        let l = "\n\nLyrics:\n[Verse 1]\nOne\nTwo";
+        let x = ask(&format!("Make a 3 minute song: warm indie pop, clear female vocal, acoustic guitar, soft piano, 96 BPM, G major{l}")).unwrap();
+        let o = x.sheet("").unwrap();
+        assert_eq!((o.style.as_str(), o.bpm, o.key.as_str(), x.long), ("warm indie pop, clear female vocal, acoustic guitar, soft piano, 96 BPM, G major", 96, "G major", Some(180)));
+        assert_eq!((o.lyrics.as_str(), x.style().is_some()), ("[Verse 1]\nOne\nTwo", true));
+        let x = ask(&format!("Make a sad country song with a male singer, steel guitar and slow drums{l}")).unwrap();
+        assert_eq!(x.style(), Some("Make a sad country song with a male singer, steel guitar and slow drums"));
+        // (too little to go by: the planner fills it out)
+        assert_eq!(ask(&format!("Make a rock song{l}")).unwrap().style(), None);
+        assert_eq!(ask("make a song about snow and ice and a very cold night in the north").unwrap().style(), None);
+        assert_eq!([asked("at 300 bpm in H major"), asked("(84 bpm), F# Minor.")], [(0, String::new()), (84, "F# minor".into())]);
     }
     #[test]
     fn leaves_the_rest_to_the_engine() {
@@ -414,17 +524,18 @@ mod tests {
     fn changes() {
         let x = after("make it slower, with a cello").unwrap();
         assert!(x.writes() && !x.plain);
-        let q = x.ask();
+        let q = x.ask(MOST);
         let t = q.get("messages").arr()[1].get("content").str().unwrap();
         assert!(t.contains("Style: slow folk") && t.contains("[Verse 1]\nSnow") && t.contains("make it slower, with a cello") && !t.contains("/audio/") && t.contains("Keep the rest"), "{t}");
-        let q = after("make it 1 minute").unwrap().ask();
+        let q = after("make it 1 minute").unwrap().ask(MOST);
         assert!(q.get("messages").arr()[1].get("content").str().unwrap().ends_with("[Verse 1], [Chorus], [Verse 2]."));
         assert!(after("remove the vocals").is_some());
         assert_eq!(after("make a song about the sea").unwrap().from, None);
-        let parts = |t: &str| ask(t).unwrap().ask().get("messages").arr()[0].get("content").str().unwrap().split_once("its tag: ").unwrap().1.split('.').next().unwrap().to_string();
+        let parts = |t: &str| ask(t).unwrap().ask(LONGEST).get("messages").arr()[0].get("content").str().unwrap().split_once("its tag: ").unwrap().1.split('.').next().unwrap().to_string();
         assert_eq!(parts("make a 1 minute song about cats"), "[Verse 1], [Chorus], [Verse 2]");
         assert_eq!([parts("make a 15 second song"), parts("make a song")], ["[Verse 1]", "[Verse 1], [Chorus], [Verse 2], [Chorus], [Bridge], [Chorus]"]);
-        assert!(parts("make a 9 minute song").ends_with("[Outro]"));
+        assert_eq!(parts("make a 3 minute song"), "[Verse 1], [Chorus], [Verse 2], [Chorus], [Bridge], [Chorus], [Verse 3], [Chorus], [Outro]");
+        assert!(parts("make a 6 minute song").ends_with("[Verse 7], [Chorus], [Outro]") && parts("make a 10 minute song").matches('[').count() == 17);
     }
     #[test]
     fn sheets() {
@@ -438,7 +549,7 @@ mod tests {
         let t = reply("http://h:1", &Made { id: ID.into(), about: "ACE-Step 1.5, 1:30, 57 s".into() }, &o);
         assert_eq!(t, format!("[song](http://h:1/audio/{ID}.mp3)\n\nACE-Step 1.5, 1:30, 57 s\n\n**Snow**\n\nStyle: soft folk, warm: slow\n\nTempo: 84, F# minor\n\n[Verse 1]  \nSnow: all day"));
         assert!(made(&t) && !made("http://h/audio/x.mp3"));
-        assert_eq!([q.seconds("[A]\na\nb"), q.seconds(&"a\n".repeat(20)), q.seconds(&"a\n".repeat(99)), q.seconds(PLAIN)], [45, 110, 240, 120]);
+        assert_eq!([q.seconds("[A]\na\nb", MOST), q.seconds(&"a\n".repeat(20), MOST), q.seconds(&"a\n".repeat(99), MOST), q.seconds(PLAIN, MOST)], [45, 110, 240, 120]);
     }
     #[test]
     fn progress() {

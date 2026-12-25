@@ -161,9 +161,9 @@ the end of `settings-nvidia.txt`). Ask in a chat: "Create an image of a red boat
 model meanwhile and answers with a link to the picture. Without a size and shape: 1024 and 3:2; at most 1792 ("2k": the longer side
 2048). With Real-ESRGAN's weights (`upscaler`), "make it 2k", "upscale it" (4k) or "upscale 2x" makes a finished picture larger, up to four times.
 
-And songs, with [acestep.cpp](https://github.com/ServeurpersoCom/acestep.cpp) and ACE-Step 1.5 Turbo (`acestep` in `settings-nvidia.txt`; 4 GB are enough). Ask in a chat: "Make a sad country song
-about losing my truck, 2 minutes", then "make it faster". The model writes the words, leaves memory, and the reply links to an MP3 (at most 4 minutes; 90 seconds of song take about a minute, and
-the writing 40 s more). "Make some relaxing piano music" is played without a singer. To have your own words sung, put them after "Lyrics:". "Write a song" still gets words alone.
+And songs, with [acestep.cpp](https://github.com/ServeurpersoCom/acestep.cpp) and ACE-Step 1.5 Turbo (`acestep` in `settings-nvidia.txt`; 4 GB are enough, also for the larger XL Turbo as Q5_K_M, up to about 3:45; with `acelong` a smaller model makes the longer ones). Ask in a chat: "Make a sad country song
+about losing my truck, 2 minutes", then "make it faster". The model writes the words, leaves memory, and the reply links to an MP3 (at most 4 minutes, or 10 with `acelong`: "make a longer song about ...", "make it longer"; 90 seconds of song take about a minute, and
+the writing 40 s more). "Make some relaxing piano music" is played without a singer. To have your own words sung, put them after "Lyrics:", and the style before it. "Write a song" still gets words alone.
 
 It listens on that machine only, unless `host = 0.0.0.0` and `key = <file with an API key>` are set. Then clients send the key as OpenAI's do
 (`Authorization: Bearer ...`), and the chat page asks for it once. The key travels unencrypted over plain HTTP: on a network you

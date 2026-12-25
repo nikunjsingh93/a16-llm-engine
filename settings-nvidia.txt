@@ -53,6 +53,9 @@ block = 2048
 # Songs on request ("make a song about ..."), made by acestep.cpp while the model is out of memory: the folder with ACE-Step 1.5's four .gguf files
 # (planner, text encoder, transformer, decoder), the folder with the programs ace-lm and ace-synth, the card's name there, and where songs are kept.
 # acestep = /path/to/ACE-Step-1.5
+# A second folder with a smaller model, for songs longer than acefit seconds (15 to 600) and for "a longer song": then up to 10 minutes. XL as Q5_K_M needs it on 4 GB.
+# acelong = /path/to/ACE-Step-1.5-smaller
+# acefit = 225
 # ace = /path/to/acestep.cpp/build
 # acedevice = Vulkan1
 # songs = /path/to/songs
