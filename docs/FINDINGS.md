@@ -349,6 +349,28 @@ The card's work at 62,000 tokens, each kernel timed by itself (`A16_LAPS=2`, the
 - As far positions became cheap, fewer near ones leave the cards more room: at 62,000 tokens they do 21% of the experts' work instead of 13% (hot, writing 21.5 against 20.2 tok/s).
 - Not done: the index in 8 bits with exact scores for the close ones, as for Qwen4. For writing it could save at most about 4 ms of some 110 a pass.
 
+## Mistral 5 Nano reads up to 2,048 tokens together (two laptops, 2026-12-25)
+
+Tokens read a second, the same text, the same bits (logits and the tokens written after it):
+
+| Read | before | after |
+|---|---|---|
+| 4,400 tokens from the start, cool | 139 | 276 |
+| 58,000 from the start | not measured | 228 (254.6 s) |
+| 4,196 after 58,000 | 121 | 227 |
+| 34,300 after 58,000, both laptops hot (14 to 18 W) | 86 | 187 |
+
+Writing is as before.
+
+- Most of the time went into sending experts to the cards: each 256 tokens asked for about half of all experts again. Of some 7 ms a token (4,400 tokens, cool), "choose", which holds this copying, had 3.3; now 0.4.
+  The idea came from strata-c2-lite (large reading batches, each layer's experts sent once); no code was taken.
+- The larger passes alone gave 139 to 229. New kernels gave the rest. Jobs of eight tokens in place of four, and four rows a thread, so that a token's numbers are read once for four rows (`nw1`, `nw2`): 50 experts with
+  8 tokens each 4.2 to 2.5 ms, with 1 or 2 tokens up to 14% slower. The dense product in blocks of 128 tokens (`nm_128`): 3.4 to 2.9 ms; five other shapes were slower.
+- **Turning a whole number into a float is slow on this card** (few units do it). A sum that starts at 0x4b400000 has the bits of the float 12582912 + sum while it stays within 22 bits, so a subtraction does it, exactly. It
+  helped the experts, but not the dense product (2.99 against 2.91 ms).
+- 4,096 tokens a pass gained nothing (197 against 211, hot; one run each). Nor did it help to give the processor less of the experts' work when hot (202 against 211), nor to read 240 tokens this way (65 against 79).
+- Heat sets the pace now: after two minutes the Dell's processor runs at 800 MHz (14 W) and its card is at 83 degrees.
+
 ## Ideas not tried
 
 - The server: a higher `ttm.pages_limit` (a boot setting) would let the chip share the experts of all layers: by calculation 160 to 170 tokens a second. That memory

@@ -53,6 +53,11 @@ unsafe impl Sync for Cu {}
 pub struct Event(H);
 unsafe impl Send for Event {}
 unsafe impl Sync for Event {}
+/// Work in a row of its own, beside the kernels' and the copies'.
+#[derive(Clone, Copy)]
+pub struct Lane(H);
+unsafe impl Send for Lane {}
+unsafe impl Sync for Lane {}
 static CU: OnceLock<Option<Cu>> = OnceLock::new();
 /// The card, if this machine has one that can hold the model's dense part and nobody turned it off.
 pub fn cu() -> Option<&'static Cu> { CU.get_or_init(|| match crate::arg("card").is_some_and(|a| a == "off") { true => None, false => Cu::open(false, PTX) }).as_ref() }
@@ -129,20 +134,29 @@ impl Cu {
     pub fn pin(&self, p: *mut u8, n: usize) -> bool { unsafe { (self.a.pin)(p as *mut c_void, n, 0) == 0 } }
     /// Starts a kernel: blocks in x and y, threads a block, its arguments (addresses and integers).
     #[track_caller]
-    pub fn go(&self, f: &str, x: usize, y: usize, b: usize, args: &[u64]) { unsafe {
+    pub fn go(&self, f: &str, x: usize, y: usize, b: usize, args: &[u64]) { self.go_in(Lane(self.q), f, x, y, b, args) }
+    /// The same in a lane, and what else can be done there.
+    #[track_caller]
+    pub fn go_in(&self, l: Lane, f: &str, x: usize, y: usize, b: usize, args: &[u64]) { unsafe {
         let p: [*const c_void; 20] = std::array::from_fn(|i| args.get(i).map_or(std::ptr::null(), |a| a as *const u64 as *const c_void));
-        let run = || ok((self.a.launch)(self.f[f], x as c_uint, y as c_uint, 1, b as c_uint, 1, 1, 0, self.q, p.as_ptr(), std::ptr::null()));
+        let run = || ok((self.a.launch)(self.f[f], x as c_uint, y as c_uint, 1, b as c_uint, 1, 1, 0, l.0, p.as_ptr(), std::ptr::null()));
         let Some(t) = &self.times else { return run() };
-        self.sync();
+        let sync = || ok((self.a.sync)(l.0));
+        sync();
         let i = std::time::Instant::now();
         run();
-        self.sync();
+        sync();
         // (products by their size)
         let k = if f == "mm" || f.starts_with("mv_") { format!("{f} {} x {}", args[if f == "mm" { 5 } else { 7 }], args[if f == "mm" { 6 } else { 8 }] * 4) } else { f.into() };
         let mut t = t.lock().unwrap();
         let e = t.entry(k).or_default();
         *e = (e.0 + i.elapsed().as_secs_f64(), e.1 + 1);
     } }
+    pub fn lane(&self) -> Lane { let mut q = std::ptr::null_mut(); unsafe { ok((self.a.stream)(&mut q, 0)) }; Lane(q) }
+    pub fn send_in(&self, l: Lane, d: u64, s: *const u8, n: usize) { unsafe { ok((self.a.up_a)(d, s as *const c_void, n, l.0)) } }
+    pub fn fetch_in(&self, l: Lane, d: *mut u8, s: u64, n: usize) { unsafe { ok((self.a.down_a)(d as *mut c_void, s, n, l.0)) } }
+    pub fn mark_in(&self, l: Lane, e: Event) { unsafe { ok((self.a.record)(e.0, l.0)) } }
+    pub fn attend_in(&self, l: Lane, e: Event) { unsafe { ok((self.a.attend)(l.0, e.0, 0)) } }
     /// With A16_LAPS=2: each kernel's time and runs since the last call.
     pub fn tell(&self) {
         let Some(t) = &self.times else { return };

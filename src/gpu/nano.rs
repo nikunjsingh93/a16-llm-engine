@@ -97,7 +97,7 @@ pub(super) fn exact(cu: &Cu, w: &W, x: u64, xs: usize, o: u64, ys: usize, n: usi
 /// o = w times the n rows in q (int8, scales in s), `ys` numbers a row
 pub(super) fn product(cu: &Cu, w: &W, q: u64, s: u64, o: u64, ys: usize, n: usize) {
     let a = |t: usize| [w.w, w.s, q + (t * w.cols) as u64, s + (t * w.cols / 8) as u64, o + (t * ys * 4) as u64, w.rows as u64, w.cols as u64 / 4, ys as u64, n as u64];
-    if n > 8 { return cu.go("nm", w.rows.div_ceil(64), n.div_ceil(64), 256, &a(0)); }
+    if n > 8 { let (f, t) = if n > 64 { ("nm_128", 128) } else { ("nm_64", 64) }; return cu.go(f, w.rows.div_ceil(64), n.div_ceil(t), 256, &a(0)); }
     for t in (0..n).step_by(4) { cu.go(["nv_1", "nv_2", "nv_3", "nv_4"][(n - t).min(4) - 1], w.rows.div_ceil(256), 1, 256, &a(t)[..8]); }
 }
 impl Card {

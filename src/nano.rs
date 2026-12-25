@@ -320,7 +320,7 @@ pub struct Buf {
     /// the streams, [stream][token][D]
     x: P<f32>,
     a: P<f32>, b: P<f32>, y: P<f32>, z: P<f32>, u: P<f32>, xs: Xs, xw: Xs,
-    /// the experts of each token in turn: their outputs, and what lies between their two matrices
+    /// the experts the processor runs, in the order of Work::v: their outputs, and what lies between their two matrices
     lat: P<f32>, mid: P<f32>, xl: Xs, xm: Xs,
     /// the positions attention picks for each token
     pick: Vec<P<u32>>, tmp: Vec<P<f32>>,
@@ -330,13 +330,14 @@ pub struct Buf {
     pub prof: [AtomicU64; PROF.len()],
 }
 impl Buf {
-    pub fn new(md: &Model, cap: usize, nt: usize) -> Buf {
+    /// `wide`: how many tokens may go through the experts together (gpu/pair.rs), MOST or more.
+    pub fn new(md: &Model, cap: usize, nt: usize, wide: usize) -> Buf {
         let m = MOST;
         let b = Buf {
             x: P::new(S * m * D), a: P::new(m * D), b: P::new(m * D), y: P::new(m * (C + 2 * H * 64 + 128)), z: P::new(m * C), u: P::new(m * D), xs: Xs::new(m, D), xw: Xs::new(m, FF),
-            lat: P::new(m * K * LAT), mid: P::new(m * FF.max(K * EF)), xl: Xs::new(m, LAT), xm: Xs::new(m * K, EF),
+            lat: P::new(m * K * LAT), mid: P::new(m * FF.max(K * EF)), xl: Xs::new(wide, LAT), xm: Xs::new(m * K, EF),
             pick: (0..m).map(|_| P::new(TOP)).collect(), tmp: (0..nt).map(|_| P::new((TOP * 8 + 64 * HD).max(cap + 64) + delta::KB + 4096 + 2048)).collect(),
-            lg: P::new(m * NE), la: P::new(m * LAT), ex: P::new(m * K), wt: P::new(m * K), acc: P::new(m * LAT), work: Default::default(), wp: Default::default(), logits: P::new(m * VOCAB), prof: Default::default(),
+            lg: P::new(wide * NE), la: P::new(wide * LAT), ex: P::new(wide * K), wt: P::new(wide * K), acc: P::new(wide * LAT), work: Default::default(), wp: Default::default(), logits: P::new(m * VOCAB), prof: Default::default(),
         };
         if let Some(c) = &md.card { c.pin(&[(b.a, m * D), (b.lg, m * NE), (b.la, m * LAT)]); }
         b
@@ -447,21 +448,25 @@ fn choose(md: &Model, m: &Moe, b: &Buf, t: usize) { unsafe {
     let all = id[..K].iter().map(|&e| p[e as usize]).sum::<f32>().max(6.103_515_6e-5);
     for i in 0..K { *b.ex.at(t * K + i) = id[i]; *b.wt.at(t * K + i) = p[id[i] as usize] / all * md.scale; }
 } }
-/// Experts to run: (expert, token, its place among the token's) by expert, and the same by token (off: where each token's begin).
+/// Experts to run: (expert, token, its place among the token's) by expert, MOST * K of them at most; and by token which of these
+/// are its (off: where each token's begin).
 #[derive(Default)]
-pub struct Work { li: usize, n: usize, v: Vec<(usize, usize, usize)>, by: Vec<(usize, usize)>, off: Vec<usize> }
+pub struct Work { li: usize, n: usize, v: Vec<(usize, usize, usize)>, by: Vec<usize>, off: Vec<usize> }
 impl Work {
     fn set(&mut self, li: usize, n: usize, take: impl Fn(usize) -> bool, b: &Buf) {
         (self.li, self.n) = (li, n);
         self.v.clear();
         self.by.clear();
         self.off.clear();
-        for t in 0..n {
-            self.off.push(self.by.len());
-            for p in 0..K { let e = unsafe { *b.ex.at(t * K + p) } as usize; if take(e) { self.v.push((e, t, p)); self.by.push((t, p)); } }
-        }
-        self.off.push(self.by.len());
+        for t in 0..n { for p in 0..K { let e = unsafe { *b.ex.at(t * K + p) } as usize; if take(e) { self.v.push((e, t, p)); } } }
+        assert!(self.v.len() <= MOST * K);
         self.v.sort_unstable();
+        self.off.resize(n + 1, 0);
+        for v in &self.v { self.off[v.1 + 1] += 1; }
+        for t in 0..n { self.off[t + 1] += self.off[t]; }
+        self.by.resize(self.v.len(), 0);
+        let mut at = self.off.clone();
+        for (i, v) in self.v.iter().enumerate() { self.by[at[v.1]] = i; at[v.1] += 1; }
     }
 }
 /// These experts' outputs times their weights, from the inputs in b.xl, added up in acc for each token. The sums are whole
@@ -469,29 +474,29 @@ impl Work {
 fn experts(th: &Th, md: &Model, w: &Work, b: &Buf, acc: P<i64>, lap: &dyn Fn(usize)) {
     let (li, n) = (w.li, w.n);
     // at most four tokens a piece
-    let mut g: Vec<&[(usize, usize, usize)]> = vec![];
-    for c in w.v.chunk_by(|a, b| a.0 == b.0) { g.extend(c.chunks(4)); }
+    let (mut g, mut i) = (vec![], 0);
+    for c in w.v.chunk_by(|a, b| a.0 == b.0) { for c in c.chunks(4) { g.push((i, c)); i += c.len(); } }
     lap(4);
-    if th.id == 0 { g.iter().for_each(|c| { md.expert(li, c[0].0); }); }
+    if th.id == 0 { g.iter().for_each(|c| { md.expert(li, c.1[0].0); }); }
     th.barrier();
     lap(5);
     // (pieces of a product)
     const Q: usize = 8;
-    let run = |i: usize, parts: usize, which: usize, xs: &dyn Fn(usize, usize) -> b32::X, o: &dyn Fn(usize, usize) -> *mut f32| unsafe {
-        let c = g[i / parts];
+    let run = |i: usize, parts: usize, which: usize, xs: &dyn Fn(usize, usize) -> b32::X, o: &dyn Fn(usize) -> *mut f32| unsafe {
+        let (at, c) = g[i / parts];
         let w = md.expert(li, c[0].0)[which];
         let k = w.rows / parts;
         let (mut x, mut y) = ([b32::X { q: std::ptr::null(), s: std::ptr::null() }; 4], [std::ptr::null_mut(); 4]);
-        for (j, &(_, t, p)) in c.iter().enumerate() { (x[j], y[j]) = (xs(t, p), o(t, p)); }
+        for (j, &(_, t, _)) in c.iter().enumerate() { (x[j], y[j]) = (xs(t, at + j), o(at + j)); }
         b32::mul(&w, i % parts * k, (i % parts + 1) * k, &x[..c.len()], &y[..c.len()]);
         for y in &y[..c.len()] { if which == 0 { act(y.add(i % parts * k), k); } }
     };
-    th.each(g.len() * Q, |i| run(i, Q, 0, &|t, _| b.xl.at(t), &|t, p| b.mid.at((t * K + p) * EF)));
-    th.each(w.by.len(), |i| unsafe { let i = w.by[i].0 * K + w.by[i].1; b.xm.put(i, b.mid.at(i * EF), EF) });
-    th.each(g.len() * Q, |i| run(i, Q, 1, &|t, p| b.xm.at(t * K + p), &|t, p| b.lat.at((t * K + p) * LAT)));
+    th.each(g.len() * Q, |i| run(i, Q, 0, &|t, _| b.xl.at(t), &|i| b.mid.at(i * EF)));
+    th.each(w.v.len(), |i| unsafe { b.xm.put(i, b.mid.at(i * EF), EF) });
+    th.each(g.len() * Q, |i| run(i, Q, 1, &|_, i| b.xm.at(i), &|i| b.lat.at(i * LAT)));
     th.each(n, |t| unsafe {
         acc.sl(t * LAT, LAT).fill(0);
-        for &(t, p) in &w.by[w.off[t]..w.off[t + 1]] { add(acc.at(t * LAT), b.lat.at((t * K + p) * LAT), *b.wt.at(t * K + p), LAT); }
+        for &i in &w.by[w.off[t]..w.off[t + 1]] { add(acc.at(t * LAT), b.lat.at(i * LAT), *b.wt.at(t * K + w.v[i].2), LAT); }
     });
 }
 /// s += x w, in whole numbers of 2^-32, cut off
@@ -695,7 +700,7 @@ pub fn cli(path: &str, tk: Vec<u32>, arg: impl Fn(&str) -> Option<String>) {
     let (step, gen_n, from) = (num("step", MOST).clamp(1, MOST), num("gen", 0), num("from", 0));
     let cap = (tk.len() + gen_n + 1).max(num("ctx", 0));
     enum E { One(Pool, State, Buf), Two(Box<pair::Pair>) }
-    let mut e = match line { Some(a) => E::Two(Box::new(pair::Pair::call(md, path, a, cap, nt))), None => E::One(Pool::new(nt), State::new(cap), Buf::new(md, cap, nt)) };
+    let mut e = match line { Some(a) => E::Two(Box::new(pair::Pair::call(md, path, a, cap, nt))), None => E::One(Pool::new(nt), State::new(cap), Buf::new(md, cap, nt, MOST)) };
     let logits = match &e { E::One(_, _, b) => b.logits, E::Two(p) => p.logits() };
     if to.is_some() { println!("ready in {:.1} s", t.elapsed().as_secs_f64()); }
     let file = |k: &str| arg(k).map(|p| Mutex::new(std::io::BufWriter::new(std::fs::File::create(p).unwrap())));
@@ -730,12 +735,18 @@ pub fn cli(path: &str, tk: Vec<u32>, arg: impl Fn(&str) -> Option<String>) {
     let tk = &tk[skip..];
     let (t, was) = (std::time::Instant::now(), now(&e));
     let mut end = 0;
-    for (i, c) in tk.chunks(step).enumerate() {
-        let is_last = i * step + c.len() == tk.len();
-        let rows: Vec<usize> = (0..c.len()).filter(|r| dump.is_some() && i * step + r >= from || is_last && r + 1 == c.len()).collect();
+    let mut i = 0;
+    while i < tk.len() {
+        // (many at once before the first whose logits are wanted)
+        let free = if dump.is_some() { from.saturating_sub(i).min(tk.len() - i - 1) } else { tk.len() - i - 1 };
+        let k = match &e { E::Two(p) if step == MOST && free > MOST => p.lot(free), _ => step.min(tk.len() - i) };
+        let c = &tk[i..i + k];
+        let is_last = i + k == tk.len();
+        let rows: Vec<usize> = (0..c.len()).filter(|r| dump.is_some() && i + r >= from || is_last && r + 1 == c.len()).collect();
         match &mut e { E::One(pool, st, b) => forward(pool, nt, md, st, b, c, &rows, (is_last && lout.is_some()).then_some(&note)), E::Two(p) => p.forward(c, &rows) }
         if let Some(f) = &dump { f.lock().unwrap().write_all(&raw(unsafe { logits.sl(0, rows.len() * VOCAB) })).unwrap(); }
         end = rows.len().saturating_sub(1);
+        i += k;
     }
     tell("reading", tk.len(), t, &mut e, was);
     if let (E::Two(p), Some("save")) = (&mut e, arg("state").as_deref()) { p.stow(true); }

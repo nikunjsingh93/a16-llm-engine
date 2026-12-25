@@ -289,6 +289,10 @@ laptops (`scripts/nano.sh`, `a16 serve <gguf> peer=`, `a16 nano-help`), or the l
 - `Hot`: experts on the cards (the same bits). In passes of 16 tokens on, each side also sends its most wanted ones to its card, as many as are done before its processor is. How long that takes is
   timed at the start: 0.53 ms each on the Dell (8 lanes), 0.42 on the P1 (16; probably held back by the copy in memory).
 - **Never pin the experts' memory** (`Cu::pin` of 29 of the Dell's 31 GB): the system had nothing left, killed its journal, and answered nobody for about 20 minutes. They go through four small pinned buffers.
+- Long readings (`Pair::long`, since 2026-12-25): up to 2,048 tokens whose logits nobody wants go through a layer together (`lot` says how many; fewer when the cards' memory is short). Router, heads and
+  feed-forward take them 256 at a time, the experts all at once: so an expert that lies in the computer's memory is sent to the card once for 2,048 tokens, not up to eight times. Two threads (`LANES`, each with a
+  queue of its own: `cuda::Lane`) copy and run them, while the processor does the least wanted ones. The streams and what else such a pass needs lie on the card between context and experts (`Spots`).
+  The draft layer is fed after the last layer, 256 at a time. The bits are those of short passes. `A16_WIDE=` (a multiple of 256, the same on both computers): another size, for tests.
 - Drafts: the draft layer from the mtp- file (layer 40; split like the others), or repeats of the text (`Look`); up to 3 a pass, fewer when unsure (`A16_UNSURE`, 0.4). Written text is the same without.
 - Steps back: the last pass's tokens (`keep`), or to one of six kept states (`mark`, `rewind`; `pair::PLACES`): before the first user turn, before the last one, before what JoltDesk adds to the last
   message only (`chat::NOTE`), and before a prompt's last token. What comes after a changed place is read again, so a long reply after such a note is read once more.
@@ -311,7 +315,8 @@ laptops (`scripts/nano.sh`, `a16 serve <gguf> peer=`, `a16 nano-help`), or the l
 - `src/nanochat.rs`: the format of the file's template. "xhigh" is its max; "off" is ours: low, with an empty thought.
 - `A16_USES=<file>`, `A16_KEEP=0` (don't write it), `A16_HOT=<most on a card>`, `A16_SWAPS`, `A16_MOST`, `A16_BEAT` (us): for tests.
 - Expected: KL against llama.cpp 0.0031 (315 of 320), past position 2,048 0.0027 (145 of 150).
-- Speeds: chat replies 25 to 35 tok/s (six short ones), a code text 34, a well-known novel 54 (nearly all drafts right). Reading: 600 tokens 195 tok/s, 2,240 tokens 152, 100 tokens about 100.
+- Speeds: chat replies 25 to 35 tok/s (six short ones), a code text 34, a well-known novel 54 (nearly all drafts right). Reading: 4,400 tokens 276 tok/s when cool, 58,000 tokens 228, from 58,000 to 92,300 with both hot 187 (since 2026-12-25;
+  FINDINGS); 600 tokens 195, 100 tokens about 100 (before that; up to 256 tokens nothing changed).
 
 ## The built-in Radeon (x86-64 Linux)
 

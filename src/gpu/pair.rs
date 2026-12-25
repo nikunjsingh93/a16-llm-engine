@@ -3,7 +3,7 @@
 //! An expert is run by a computer that has it. Who has what is worked out by both alike (`Dir`), so nothing need be said.
 use super::card::{open, put};
 use super::*;
-use crate::gpu::cuda::{Cu, Event};
+use crate::gpu::cuda::{Cu, Event, Lane};
 use crate::model::{CELLS, PIC};
 use std::io::{ErrorKind::WouldBlock, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
@@ -48,6 +48,10 @@ const SHELF: usize = 4096;
 const OLD: usize = 128;
 /// how many experts a card keeps when the longest context is full
 const LEFT: usize = 32;
+
+/// How many tokens a long reading takes through a layer together, at most (`Pair::long`): the more, the less often an expert is
+/// sent to the card. (A16_WIDE: a test, a multiple of MOST; the same on both computers.)
+fn wide() -> usize { static F: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); *F.get_or_init(|| std::env::var("A16_WIDE").ok().and_then(|s| s.parse().ok()).unwrap_or(2048).max(MOST)) }
 
 // ---- the network ----
 /// Thunderbolt's network driver holds back small packets (up to a millisecond) until others follow. So while a pass runs, a
@@ -139,11 +143,13 @@ struct Dir {
     /// the processors: work in this pass, time for a unit of it, time a pass lately
     sum: [f64; 2], rate: [f64; 2], load: [f64; 2],
     asked: u64, missed: u64, hot: u64,
+    /// how long each computer takes to send an expert to its card (seconds)
+    each: [f64; 2],
 }
 impl Dir {
     fn new(room: [usize; 2], card: [usize; 2]) -> Dir {
         Dir { ram: room.map(Set::new), card: card.map(Set::new), open: card, late: [0; 2], fly: vec![false; XL * NE], score: vec![0.0; XL * NE], unit: 1.0, uses: vec![0.0; XL * NE], stamp: vec![0; XL * NE], turn: 0, pass: 0, few: false,
-            sum: [0.0; 2], rate: [1.0; 2], load: [0.0; 2], asked: 0, missed: 0, hot: 0 }
+            sum: [0.0; 2], rate: [1.0; 2], load: [0.0; 2], asked: 0, missed: 0, hot: 0, each: [0.0005; 2] }
     }
     /// The start: all of the experts, as far as there is room, by how much each was `used` before. The most used also go to
     /// the cards; of the others both computers get as much work, as long as there is room.
@@ -195,31 +201,32 @@ impl Dir {
     fn assign(&mut self, l: usize, n: usize, v: &[(usize, usize)], who: &mut [u8; NE], todo: &mut Vec<Task>) {
         self.turn += 1;
         self.asked += v.len() as u64;
-        // what work it is: the first of up to four tokens costs most
-        let cost = |k: usize| k.div_ceil(4) as f64 + 0.5 * (k - k.div_ceil(4)) as f64;
-        let r = self.rate;
+        // what work it is for a side: the first of up to four tokens costs most; in long readings the cards do nearly all
+        let (r, each) = (self.rate, self.each);
+        let cost = |s: usize, k: usize| if n > MOST { each[s] + k as f64 * USE } else { (k.div_ceil(4) as f64 + 0.5 * (k - k.div_ceil(4)) as f64) * r[s] };
+        let most = most() * n.div_ceil(MOST);
         let (mut w, mut both, mut miss) = ([0.0; 2], vec![], vec![]);
         for &(e, k) in v {
             let x = l * NE + e;
             // (a prompt tells what the answer will want)
-            self.score[x] += k.min(most()) as f64 * self.unit;
-            self.uses[x] += k.min(most()) as f32;
+            self.score[x] += k.min(most) as f64 * self.unit;
+            self.uses[x] += k.min(most) as f32;
             self.stamp[x] = self.turn;
             if let Some(s) = (0..2).find(|&s| self.card[s].has[x]) { who[e] = 2 + s as u8; self.hot += 1; continue; }
             match [0, 1].map(|s: usize| self.ram[s].has[x]) {
                 [true, true] => both.push((e, k)),
                 [false, false] => miss.push((e, k)),
-                [_, b] => { who[e] = b as u8; w[b as usize] += cost(k) * r[b as usize]; }
+                [_, b] => { who[e] = b as u8; w[b as usize] += cost(b as usize, k); }
             }
         }
-        for (e, k) in both { let s = (w[1] + cost(k) * r[1] < w[0] + cost(k) * r[0]) as usize; who[e] = s as u8; w[s] += cost(k) * r[s]; }
+        for (e, k) in both { let s = (w[1] + cost(1, k) < w[0] + cost(0, k)) as usize; who[e] = s as u8; w[s] += cost(s, k); }
         self.missed += miss.len() as u64;
         // (some are on their way)
         miss.retain(|&(e, k)| {
             let x = l * NE + e;
             let Some(s) = (0..2).find(|&s| self.fly[x] && self.ram[s].fly.iter().any(|f| f.0 == x)) else { return true };
             who[e] = s as u8;
-            w[s] += cost(k) * r[s];
+            w[s] += cost(s, k);
             todo.push((s, Do::Hurry, self.ram[s].slots.iter().position(|&y| y == x).unwrap(), x));
             false
         });
@@ -237,7 +244,7 @@ impl Dir {
             for (e, k) in miss {
                 let s = if free[0].is_empty() { 1 } else if free[1].is_empty() { 0 } else { (w[1] < w[0]) as usize };
                 let (_, _, i) = free[s].pop().expect("no room for a layer's experts");
-                w[s] += cost(k) * r[s];
+                w[s] += cost(s, k);
                 who[e] = s as u8;
                 let x = l * NE + e;
                 self.ram[s].give(i, x);
@@ -366,7 +373,9 @@ fn swaps() -> usize { static F: std::sync::OnceLock<usize> = std::sync::OnceLock
 const SPOT: usize = 2 * HALF;
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Job { w: u64, n: i32, u: i32, t: [i32; 4], by: [f32; 4] }
+struct Job<const T: usize> { w: u64, n: i32, u: i32, t: [i32; T], by: [f32; T] }
+/// tokens of a job in long readings, which have a kernel of their own
+const EIGHT: usize = 8;
 /// uses of experts that are run together at most
 const USES: usize = 512;
 struct Hot { end: u64, go: std::sync::mpsc::Sender<(usize, usize)>, come: Arc<AtomicU64>, h: P<u8>, sums: P<i64>, j: u64, q: u64, qs: u64, acc: u64,
@@ -406,7 +415,7 @@ impl Hot {
             }
         });
         let f = |b: usize| ro.alloc(b);
-        let sz = size_of::<Job>();
+        let sz = size_of::<Job<4>>();
         Hot { end, go, come, h: P(cu.host(MOST * K * sz + MOST * (LAT + LAT / 8))), sums: P(cu.host(MOST * LAT)), j: f(MOST * K * sz + MOST * (LAT + LAT / 8)), q: f(USES * EF), qs: f(USES * EF / 8), acc: f(MOST * LAT * 8), raw: f(2 * PIECE), spot: f(SPOT), way: std::array::from_fn(|_| (P(cu.host(2 * PIECE)), cu.event())), ahead: 0.01, each: 0.0004 }
     }
     /// Times the way to the card, as `run` goes it.
@@ -429,8 +438,8 @@ impl Hot {
     } }
     /// Starts these experts: `here` are on the card, for `sent` it is where they are in memory. The inputs of the n tokens
     /// are in b.xl. The sums come to `sums`.
-    fn run(&self, cu: &Cu, md: &Model, b: &Buf, li: usize, here: &[Job], sent: &[(usize, Vec<Job>)], n: usize) { unsafe {
-        let sz = size_of::<Job>();
+    fn run(&self, cu: &Cu, md: &Model, b: &Buf, li: usize, here: &[Job<4>], sent: &[(usize, Vec<Job<4>>)], n: usize) { unsafe {
+        let sz = size_of::<Job<4>>();
         for t in 0..n {
             let i = b.xl.at(t);
             std::ptr::copy_nonoverlapping(i.q as *const u8, self.h.at(t * LAT), LAT);
@@ -438,7 +447,7 @@ impl Hot {
         }
         let first = n * (LAT + LAT / 8);
         let mut k = 0;
-        for j in here.iter().chain(sent.iter().flat_map(|s| &s.1)) { (self.h.at(first + k * sz) as *mut Job).write_unaligned(*j); k += 1; }
+        for j in here.iter().chain(sent.iter().flat_map(|s| &s.1)) { (self.h.at(first + k * sz) as *mut Job<4>).write_unaligned(*j); k += 1; }
         cu.send(self.j, self.h.0, first + k * sz);
         cu.go("nzero", (n * LAT).div_ceil(256), 1, 256, &[self.acc, (n * LAT) as u64]);
         let go = |a: usize, k: usize| {
@@ -464,11 +473,109 @@ impl Hot {
         cu.fetch(self.sums.0, self.acc, n * LAT);
     } }
 }
-/// The tokens that want an expert, four at a time; `u` counts the uses, so that a piece's lie in one lot of USES.
-fn jobs(w: u64, v: &[(i32, f32)], u: &mut usize, o: &mut Vec<Job>) {
-    for c in v.chunks(4) {
+/// About how long a card takes for an expert and one token more, in seconds.
+const USE: f64 = 0.00001;
+
+// ---- experts of a long reading, on the card ----
+/// How many are under way at once: while one is sent another is run. Each lane has its memory on the card: an expert as the file
+/// has it with what is to be done with it, then laid out, then what is between its products.
+const LANES: usize = 2;
+const RAW: usize = 2 * PIECE + (64 << 10);
+const LANE: usize = RAW + (SPOT + 255) / 256 * 256 + USES * EF / 8 * 9;
+/// One layer's: `here`, those on the card already; `todo`, the others, with the tokens that want them. `at`: the lanes' memory; j: the
+/// tokens' inputs, then the jobs of `here`.
+struct Load { li: usize, n: usize, here: Vec<Job<EIGHT>>, todo: Mutex<VecDeque<(usize, Vec<Job<EIGHT>>)>>, at: u64, j: u64, acc: u64, begun: Event, left: AtomicU64, end: Mutex<Option<Instant>>, done: AtomicBool }
+/// What a long reading needs beside the rest, for `wide()` tokens. (Of each: mine and the other's.)
+struct Far2 { ha: P<u8>, hb: P<u8>, fa: P<f32>, fb: P<f32>, hq: P<i8>, hs: P<f32>, h: P<u8>, sums: P<i64>, theirs: P<i64>,
+    heads: Vec<Event>, ffn: Vec<Event>, asked: Event, begun: Event, q: Lane, go: Vec<std::sync::mpsc::Sender<Arc<Load>>>,
+    /// the processor's part of the experts' work, by `ours`, for a token: in layers with attention, in others
+    part: [f64; 2] }
+/// Where a long reading's things lie on the card: streams, outputs of the feed-forward, the experts' sums, the lanes' part.
+#[derive(Clone, Copy)]
+struct Spots { x: u64, u: u64, acc: u64, j: u64, at: u64 }
+impl Spots {
+    fn at(p: u64, n: usize) -> (Spots, usize) {
+        let mut o = 0;
+        let mut f = |b: usize| { let a = p + o as u64; o += b.next_multiple_of(256); a };
+        let s = Spots { x: f(n * S * D * 4), u: f(n * D * 4), acc: f(n * LAT * 8), j: f(n * (LAT + LAT / 8) + (n * K / EIGHT + NE) * size_of::<Job<EIGHT>>()), at: f(LANES * LANE) };
+        (s, o)
+    }
+}
+impl Far2 {
+    fn new(cu: &'static Cu, md: &'static Model) -> Far2 {
+        let n = wide();
+        let ev = |k: usize| (0..k).map(|_| cu.event()).collect::<Vec<_>>();
+        let sums = P(cu.host::<i64>(n * LAT));
+        let ends: Arc<Vec<Event>> = Arc::new(ev(LANES));
+        let go = (0..LANES).map(|i| {
+            let (go, todo) = std::sync::mpsc::channel::<Arc<Load>>();
+            let (q, way, ends) = (cu.lane(), [0; 2].map(|_| (P(cu.host::<u8>(RAW)), cu.event())), ends.clone());
+            std::thread::spawn(move || {
+                crate::sys::aside();
+                cu.here();
+                for w in todo { lane(cu, md, i, q, &way, &ends, &w, sums); }
+            });
+            go
+        }).collect();
+        Far2 { ha: P(cu.host(n * GA / 32 * 36)), hb: P(cu.host(n * GA / 32 * 36)), fa: P(cu.host(n * D)), fb: P(cu.host(n * D)), hq: P(cu.host(n * LAT)), hs: P(cu.host(n * LAT / 32)),
+            h: P(cu.host(n * (LAT + LAT / 8) + (n * K / EIGHT + NE) * size_of::<Job<EIGHT>>())), sums, theirs: P::new(MOST * LAT), heads: ev(n / MOST), ffn: ev(n / MOST), asked: cu.event(), begun: cu.event(), q: cu.lane(), go, part: [0.00003; 2] }
+    }
+}
+/// Waits for the card without keeping a core busy.
+fn nap(cu: &Cu, e: Event) { while !cu.done(e) { std::thread::sleep(Duration::from_micros(20)); } }
+/// A lane's share of a layer's experts. The last lane to end has the sums sent.
+fn lane(cu: &Cu, md: &Model, me: usize, q: Lane, way: &[(P<u8>, Event); 2], ends: &[Event], w: &Load, sums: P<i64>) { unsafe {
+    let raw = w.at + (me * LANE) as u64;
+    let spot = raw + RAW as u64;
+    let mid = spot + SPOT.next_multiple_of(256) as u64;
+    let (mids, sz) = (mid + (USES * EF) as u64, size_of::<Job<EIGHT>>());
+    let run = |j: u64, v: &[Job<EIGHT>]| {
+        let mut a = 0;
+        while a < v.len() {
+            let k = 1 + v[a + 1..].iter().take_while(|j| j.u > 0).count();
+            let j = j + (a * sz) as u64;
+            cu.go_in(q, "nw1", EF / 64, k, 64, &[j, w.j, w.j + (w.n * LAT) as u64, mid, mids]);
+            cu.go_in(q, "nw2", LAT / 64, k, 64, &[j, mid, mids, w.acc]);
+            a += k;
+        }
+    };
+    cu.attend_in(q, w.begun);
+    if me == 0 { run(w.j + (w.n * (LAT + LAT / 8)) as u64, &w.here); }
+    for i in 0.. {
+        // (first those that are in memory)
+        let (e, mut v) = loop {
+            let mut t = w.todo.lock().unwrap();
+            if let Some(i) = t.iter().position(|x| !md.tab[w.li * NE + x.0].load(Acquire).is_null()) { break t.remove(i).unwrap(); }
+            if t.is_empty() { break (NONE, vec![]); }
+            drop(t);
+            std::thread::sleep(Duration::from_micros(50));
+        };
+        if e == NONE { break; }
+        let (h, ev) = &way[i % 2];
+        nap(cu, *ev);
+        std::ptr::copy_nonoverlapping((md.expert(w.li, e)[0].p as usize - md.skew[w.li][0]) as *const u8, h.0, 2 * PIECE);
+        for (k, j) in v.iter_mut().enumerate() { j.w = spot; (h.at(2 * PIECE + k * sz) as *mut Job<EIGHT>).write_unaligned(*j); }
+        assert!(2 * PIECE + v.len() * sz <= RAW);
+        cu.send_in(q, raw, h.0, 2 * PIECE + v.len() * sz);
+        cu.mark_in(q, *ev);
+        cu.go_in(q, "nlay", 768, 1, 256, &[raw, spot, md.skew[w.li][0] as u64, (PIECE + md.skew[w.li][1]) as u64]);
+        run(raw + 2 * PIECE as u64, &v);
+    }
+    cu.mark_in(q, ends[me]);
+    if w.left.fetch_sub(1, AcqRel) == 1 {
+        for (i, e) in ends.iter().enumerate() { if i != me { cu.attend_in(q, *e); } }
+        cu.fetch_in(q, sums.0 as *mut u8, w.acc, w.n * LAT * 8);
+        cu.mark_in(q, ends[me]);
+        nap(cu, ends[me]);
+        *w.end.lock().unwrap() = Some(Instant::now());
+        w.done.store(true, Release);
+    }
+} }
+/// The tokens that want an expert, T at a time; `u` counts the uses, so that a piece's lie in one lot of USES.
+fn jobs<const T: usize>(w: u64, v: &[(i32, f32)], u: &mut usize, o: &mut Vec<Job<T>>) {
+    for c in v.chunks(T) {
         if *u % USES + c.len() > USES { *u = u.next_multiple_of(USES); }
-        let mut j = Job { w, n: c.len() as i32, u: (*u % USES) as i32, t: [0; 4], by: [0.0; 4] };
+        let mut j = Job { w, n: c.len() as i32, u: (*u % USES) as i32, t: [0; T], by: [0.0; T] };
         for (i, &(t, by)) in c.iter().enumerate() { (j.t[i], j.by[i]) = (t, by); }
         *u += c.len();
         o.push(j);
@@ -527,7 +634,7 @@ use super::card::{Room, W};
 
 pub const LAPS: [&str; 14] = ["starting kernels", "wait for the router", "choose", "wait for the heads", "swap the heads", "wait for the experts", "wait for the feed-forward", "swap", "sums", "logits", "(the experts, beside)", "(waiting for the file)", "(until they start)", "guessing"];
 pub struct Pair {
-    cu: &'static Cu, me: usize, md: &'static Model, b: &'static Buf, team: &'static Team, link: Link, dir: Dir, work: Work, hot: Hot, jobs: Vec<Job>, carded: bool,
+    cu: &'static Cu, me: usize, md: &'static Model, b: &'static Buf, team: &'static Team, link: Link, dir: Dir, work: Work, hot: Hot, jobs: Vec<Job<4>>, carded: bool,
     /// uses of the experts before this run; how many the card gets at the start
     used: Vec<f32>, all: Vec<usize>, first: u64,
     l: Vec<PL>, next: Option<PNext>,
@@ -554,7 +661,7 @@ pub struct Pair {
     /// halves of the feed-forward, then the experts' sums
     fa: P<u8>, fb: P<u8>,
     hq: P<i8>, hs: P<f32>, hl: P<f32>,
-    ev: [Event; 3], pub laps: [f64; LAPS.len()], t: Instant,
+    ev: [Event; 3], far: Far2, pub laps: [f64; LAPS.len()], t: Instant,
 }
 impl Pair {
     fn new(md: &'static Model, link: Link, me: usize, cap: usize, mut room: [usize; 2], nt: usize) -> Pair {
@@ -613,8 +720,8 @@ impl Pair {
         let m = MOST;
         // (q: a token has up to 2 D numbers, before the draft layer)
         let f = |n: usize| ro.alloc(n * 4);
-        let b: &'static Buf = Box::leak(Box::new(Buf::new(md, 1, 1)));
-        for (p, n) in [(b.lg, m * NE), (b.la, m * LAT)] { assert!(cu.pin(p.0 as *mut u8, n * 4), "can't pin memory"); }
+        let b: &'static Buf = Box::leak(Box::new(Buf::new(md, 1, 1, wide())));
+        for (p, n) in [(b.lg, wide() * NE), (b.la, wide() * LAT)] { assert!(cu.pin(p.0 as *mut u8, n * 4), "can't pin memory"); }
         let far = md.far.lock().unwrap();
         assert!(room[me] <= far.slots.len());
         drop(far);
@@ -626,7 +733,7 @@ impl Pair {
             x: f(m * S * D), q: f(m * D / 2), qs: f(m * D / 16), o: f(m * D), big: f(m * YS), qk: f(m * HS * 4 * 128), v: f(m * HS * R * 64), ab: f(m * HS * 4), mid: f(m * FF / 2), mq: f(m * FF / 4), ms: f(m * FF / 32),
             u: f(m * D), ub: f(m * D), u2: f(m * D), lg: f(m * NE), la: f(m * LAT), iq: f(m * IX), hw: f(m * 4), f: f(PICK * cap), sel: f(m * TOP), w: f(m * TOP * 8), m: f(m * 64), po: f(m * 64 * HD), ps: f(m * 64), lo: f(LR * VOCAB / 2),
             hx: P(cu.host(m * S * D)), ha: P(cu.host(m * GA / 32 * 36)), hb: P(cu.host(m * GA / 32 * 36)), fa, fb: P(cu.host(m * (D * 4 + LAT * 8))), hq: P(cu.host(m * LAT)), hs: P(cu.host(m * LAT / 32)), hl: P(cu.host(LR * VOCAB / 2)),
-            ev: [cu.event(), cu.event(), cu.event()], laps: [0.0; LAPS.len()], t: Instant::now(),
+            ev: [cu.event(), cu.event(), cu.event()], far: Far2::new(cu, md), laps: [0.0; LAPS.len()], t: Instant::now(),
         };
         // what is left of the card is for the attention's caches, a position after the other from the start on, and as long as
         // these don't need it for experts, from the end on
@@ -668,7 +775,7 @@ impl Pair {
         }
         p.clear();
         p.hot = Hot::new(cu, md, at + share as u64, &ro);
-        let card = p.open(0);
+        let card = p.open(0, 0);
         p.dir = Dir::new(room, card);
         // how much each expert was used, as the first computer knows
         let used = P::<f32>::new(XL * NE);
@@ -700,7 +807,8 @@ impl Pair {
     fn product(&self, w: &W, q: u64, s: u64, o: u64, ys: usize, n: usize) { super::card::product(self.cu, w, q, s, o, ys, n); }
     fn read(&self, r: &Rd, o: u64, n: usize) { self.cu.go("nread", n, 1, 96, &[self.x, r.w, r.norm, o, self.q, self.qs]); }
     fn lap(&mut self, i: usize) { let t = Instant::now(); self.laps[i] += (t - self.t).as_secs_f64(); self.t = t; }
-    fn wait(&mut self, e: usize, lap: usize) { self.lap(0); while !self.cu.done(self.ev[e]) { self.link.idle(); } self.lap(lap); }
+    fn wait(&mut self, e: usize, lap: usize) { self.wait_for(self.ev[e], lap) }
+    fn wait_for(&mut self, e: Event, lap: usize) { self.lap(0); while !self.cu.done(e) { self.link.idle(); } self.lap(lap); }
     /// What stands for a token at the start: its embedding, or a picture's row (as in model.rs).
     fn row(&self, k: u32, o: &mut [f32]) {
         if k < PIC { return b32::row(&self.md.embd, k as usize, o); }
@@ -850,51 +958,7 @@ impl Pair {
             cu.fetch(b.la.0, self.la, n * LAT);
             cu.mark(self.ev[0]);
         }
-        self.read(&c.read, if c.att.is_some() { self.o } else { 0 }, n);
-        // the heads
-        let (out, g) = if let Some(r) = &c.rec {
-            self.product(&r.p, self.q, self.qs, self.big, YS, n);
-            cu.go("nconv_12", n, HS, 128, &[self.big, r.past, r.conv, r.dt, r.a, self.qk, self.v, self.ab, base as u64]);
-            cu.go("ndelta_12", HS, 1, 128, &[r.s, self.qk, self.v, self.ab, self.mid, n as u64, if n <= DRAFT { r.snap } else { 0 }]);
-            cu.go("nout_12", n, HS, 64, &[self.mid, self.big, r.norm, self.mq, self.ms]);
-            for t in n.saturating_sub(DRAFT)..n { cu.copy(r.past + ((base + t) % 8 * CS * 4) as u64, self.big + (t * YS * 4) as u64, CS * 4); }
-            (&r.out, GS)
-        } else {
-            let r = c.att.as_ref().unwrap();
-            self.product(&r.p, self.q, self.qs, self.big, YA, n);
-            cu.go("nkv", n, 1, 256, &[self.big, r.kn[0], r.kn[1], r.k, r.v, r.ik, base as u64, self.step as u64, self.near as u64, r.k2, r.v2, r.ik2, self.off as u64, self.thin as u64, r.wh]);
-            let (mut wh, mut shelf) = (r.wh, r.shelf);
-            if base + n > TOP {
-                let few = n < DRAFT;
-                // (each block takes a stretch of the positions)
-                let len = if few { 32 } else { (base + n).div_ceil(64).next_multiple_of(128) };
-                cu.go("nln", n, 1, 96, &[self.o, r.qn[0], r.qn[1], r.proj, self.q, self.qs, self.hw]);
-                self.product(&r.iq, self.q, self.qs, self.iq, IX, n);
-                for t in (0..n).step_by(PICK) {
-                    let (k, base) = (PICK.min(n - t), base + t);
-                    cu.go(if few { "nscore_8" } else { "nscore_16" }, (base + k).div_ceil(len), 1, 256, &[self.iq + (t * IX * 4) as u64, self.hw + (t * 16) as u64, r.ik, self.f, self.cap as u64, base as u64, k as u64, self.step as u64, self.near as u64, r.ik2, self.thin as u64, len as u64]);
-                    cu.go(if few { "npick_8" } else { "npick_16" }, k, 1, if few { 1024 } else { 256 }, &[self.f, self.sel + (t * TOP * 4) as u64, self.cap as u64, base as u64]);
-                }
-                if base + n > self.near && self.want != 0 {
-                    self.turn += 1;
-                    let (np, turn) = (base + n - self.near, self.turn as u64);
-                    cu.go("nwant", n, 1, 256, &[self.sel, self.want, base as u64, self.near as u64, turn]);
-                    let most = if few { SHELF } else { self.most };
-                    if few {
-                        cu.go("nshelf", 1, 1, 256, &[self.want, r.wh, r.own, self.list, np as u64, turn, OLD as u64]);
-                    } else {
-                        (wh, shelf, self.void) = (self.wide, self.shelf, true);
-                        cu.go("nshelves", 1, 1, 256, &[self.want, wh, self.list, np as u64, turn, most as u64]);
-                    }
-                    cu.go("nbring", np.min(n * TOP).min(most).div_ceil(32), 1, 256, &[self.list, r.k2, shelf, self.off as u64, most as u64]);
-                }
-            }
-            let parts = (base + n).min(TOP).div_ceil(256);
-            cu.go("nkeys", n, parts, 256, &[self.big, r.k, self.sel, self.w, self.m, base as u64, self.step as u64, self.near as u64, r.k2, self.off as u64, wh, shelf]);
-            cu.go("nvals", n, parts, 256, &[r.v, self.sel, self.w, self.m, self.po, self.ps, base as u64, self.step as u64, self.near as u64, r.v2, self.off as u64, wh, shelf]);
-            cu.go("nato", n, NH / 2, 256, &[self.po, self.ps, self.mq, self.ms, base as u64]);
-            (&r.out, GA)
-        };
+        let (out, g) = self.heads(c, n, base);
         cu.fetch(self.ha.0, self.mq, n * g);
         cu.fetch(self.ha.at(n * g), self.ms, n * g / 8);
         cu.mark(self.ev[1]);
@@ -953,6 +1017,248 @@ impl Pair {
             self.product(&m.up, self.q, self.qs, self.u2, D, n);
         }
         cu.go("nwrite", n, 1, 256, &[self.x, f.write, self.u, self.ub, if moe.is_some() { self.u2 } else { 0 }]);
+    }
+    /// This card's half of a layer's heads for the n tokens from position `base` on, into mq and ms: the product that follows, and how many
+    /// numbers a token has.
+    fn heads<'a>(&mut self, c: &'a PL, n: usize, base: usize) -> (&'a W, usize) {
+        let cu = self.cu;
+        self.read(&c.read, if c.att.is_some() { self.o } else { 0 }, n);
+        if let Some(r) = &c.rec {
+            self.product(&r.p, self.q, self.qs, self.big, YS, n);
+            cu.go("nconv_12", n, HS, 128, &[self.big, r.past, r.conv, r.dt, r.a, self.qk, self.v, self.ab, base as u64]);
+            cu.go("ndelta_12", HS, 1, 128, &[r.s, self.qk, self.v, self.ab, self.mid, n as u64, if n <= DRAFT { r.snap } else { 0 }]);
+            cu.go("nout_12", n, HS, 64, &[self.mid, self.big, r.norm, self.mq, self.ms]);
+            for t in n.saturating_sub(DRAFT)..n { cu.copy(r.past + ((base + t) % 8 * CS * 4) as u64, self.big + (t * YS * 4) as u64, CS * 4); }
+            (&r.out, GS)
+        } else {
+            let r = c.att.as_ref().unwrap();
+            self.product(&r.p, self.q, self.qs, self.big, YA, n);
+            cu.go("nkv", n, 1, 256, &[self.big, r.kn[0], r.kn[1], r.k, r.v, r.ik, base as u64, self.step as u64, self.near as u64, r.k2, r.v2, r.ik2, self.off as u64, self.thin as u64, r.wh]);
+            let (mut wh, mut shelf) = (r.wh, r.shelf);
+            if base + n > TOP {
+                let few = n < DRAFT;
+                // (each block takes a stretch of the positions)
+                let len = if few { 32 } else { (base + n).div_ceil(64).next_multiple_of(128) };
+                cu.go("nln", n, 1, 96, &[self.o, r.qn[0], r.qn[1], r.proj, self.q, self.qs, self.hw]);
+                self.product(&r.iq, self.q, self.qs, self.iq, IX, n);
+                for t in (0..n).step_by(PICK) {
+                    let (k, base) = (PICK.min(n - t), base + t);
+                    cu.go(if few { "nscore_8" } else { "nscore_16" }, (base + k).div_ceil(len), 1, 256, &[self.iq + (t * IX * 4) as u64, self.hw + (t * 16) as u64, r.ik, self.f, self.cap as u64, base as u64, k as u64, self.step as u64, self.near as u64, r.ik2, self.thin as u64, len as u64]);
+                    cu.go(if few { "npick_8" } else { "npick_16" }, k, 1, if few { 1024 } else { 256 }, &[self.f, self.sel + (t * TOP * 4) as u64, self.cap as u64, base as u64]);
+                }
+                if base + n > self.near && self.want != 0 {
+                    self.turn += 1;
+                    let (np, turn) = (base + n - self.near, self.turn as u64);
+                    cu.go("nwant", n, 1, 256, &[self.sel, self.want, base as u64, self.near as u64, turn]);
+                    let most = if few { SHELF } else { self.most };
+                    if few {
+                        cu.go("nshelf", 1, 1, 256, &[self.want, r.wh, r.own, self.list, np as u64, turn, OLD as u64]);
+                    } else {
+                        (wh, shelf, self.void) = (self.wide, self.shelf, true);
+                        cu.go("nshelves", 1, 1, 256, &[self.want, wh, self.list, np as u64, turn, most as u64]);
+                    }
+                    cu.go("nbring", np.min(n * TOP).min(most).div_ceil(32), 1, 256, &[self.list, r.k2, shelf, self.off as u64, most as u64]);
+                }
+            }
+            let parts = (base + n).min(TOP).div_ceil(256);
+            cu.go("nkeys", n, parts, 256, &[self.big, r.k, self.sel, self.w, self.m, base as u64, self.step as u64, self.near as u64, r.k2, self.off as u64, wh, shelf]);
+            cu.go("nvals", n, parts, 256, &[r.v, self.sel, self.w, self.m, self.po, self.ps, base as u64, self.step as u64, self.near as u64, r.v2, self.off as u64, wh, shelf]);
+            cu.go("nato", n, NH / 2, 256, &[self.po, self.ps, self.mq, self.ms, base as u64]);
+            (&r.out, GA)
+        }
+    }
+    /// How many of the next `left` tokens to read together.
+    pub fn lot(&self, left: usize) -> usize {
+        let fits = |n: usize| { let held = self.held_by(self.pos + n) + Spots::at(0, n).1 + 4096; self.share.iter().all(|&s| s >= held) };
+        let mut n = left.min(wide());
+        while n > MOST && !fits(n) { n = (n - 1) / MOST * MOST; }
+        n
+    }
+    /// A pass of more than MOST tokens, none of whose logits are wanted. All go through a layer before any goes on to the next: MOST at a time
+    /// through its heads and feed-forward, all together through its experts, so that each of these is sent to the card once.
+    /// The bits are those of short passes. What it needs on the card lies between the context and the experts there.
+    fn long(&mut self, toks: &[u32]) {
+        let (cu, n, base, md) = (self.cu, toks.len(), self.pos, self.md);
+        assert!(n <= wide() && base + n <= self.cap);
+        self.t = Instant::now();
+        self.settle(n);
+        self.feed(Some(toks[0]));
+        let parts: Vec<(usize, usize)> = (0..n).step_by(MOST).map(|a| (a, MOST.min(n - a))).collect();
+        let (g, all) = Spots::at((self.hot.end - self.share[self.me] as u64 + self.held_by(base + n) as u64).next_multiple_of(256), n);
+        assert!(g.x + all as u64 <= spot(self.hot.end, 0) + SPOT as u64 - (self.dir.open[self.me] * SPOT) as u64);
+        let x0 = self.x;
+        let xs = |a: usize| g.x + (a * S * D * 4) as u64;
+        for &(a, k) in &parts {
+            for t in 0..k { unsafe {
+                let o = self.hx.sl(t * S * D, D);
+                self.row(toks[a + t], o);
+                for s in 1..S { std::ptr::copy_nonoverlapping(o.as_ptr(), self.hx.at((t * S + s) * D), D); }
+            } }
+            cu.send(xs(a), self.hx.0, k * S * D);
+            cu.sync();
+        }
+        let layers = std::mem::take(&mut self.l);
+        for (li, (c, l)) in layers.iter().zip(&md.l).enumerate() {
+            let t = Instant::now();
+            self.layer_long(li, c, l, n, base, &parts, g);
+            let d = crate::gpu::heat::ease(t.elapsed());
+            if !d.is_zero() { std::thread::sleep(d); self.t = Instant::now(); }
+        }
+        self.l = layers;
+        // (the draft layer sees each part before the next one's outputs take its place)
+        for &(a, k) in &parts {
+            self.x = xs(a);
+            self.read(&self.head, if self.next.is_some() { self.hh } else { 0 }, k);
+            self.x = x0;
+            self.pos += k;
+            self.hist.extend(&toks[a..a + k]);
+            self.h0 = base + a;
+            self.dir.age();
+            self.feed(toks.get(a + k).copied());
+        }
+        cu.sync();
+        self.lap(9);
+        cu.tell();
+    }
+    fn layer_long(&mut self, li: usize, c: &PL, l: &Layer, n: usize, base: usize, parts: &[(usize, usize)], g: Spots) {
+        let (cu, b, x0) = (self.cu, self.b, self.x);
+        let xs = |a: usize| g.x + (a * S * D * 4) as u64;
+        let us = |a: usize| g.u + (a * D * 4) as u64;
+        let moe = c.ffn.as_ref().and_then(|f| f.moe.as_ref());
+        if let Some(m) = moe {
+            for &(a, k) in parts {
+                self.x = xs(a);
+                self.read(&m.read, self.o, k);
+                cu.go("nrt", NE / 64, k.div_ceil(4), 64, &[m.router, self.o, self.lg, k as u64]);
+                self.product(&m.down, self.q, self.qs, self.la, LAT, k);
+                cu.fetch(b.lg.at(a * NE), self.lg, k * NE);
+                cu.fetch(b.la.at(a * LAT), self.la, k * LAT);
+            }
+            cu.mark(self.far.asked);
+        }
+        let mut heads = None;
+        for (i, &(a, k)) in parts.iter().enumerate() {
+            self.x = xs(a);
+            let (out, w) = self.heads(c, k, base + a);
+            let h = self.far.ha.at(a * GA / 32 * 36);
+            cu.fetch(h, self.mq, k * w);
+            cu.fetch(h.wrapping_add(k * w), self.ms, k * w / 8);
+            cu.mark(self.far.heads[i]);
+            heads = Some((out, w));
+        }
+        self.x = x0;
+        let (out, w) = heads.unwrap();
+        let load = moe.map(|_| { self.wait_for(self.far.asked, 1); let o = self.route_long(li, n, l.ffn.as_ref().unwrap().moe.as_ref().unwrap(), g, c.att.is_some()); self.lap(2); o });
+        for (i, &(a, k)) in parts.iter().enumerate() {
+            self.wait_for(self.far.heads[i], 3);
+            let (h, o) = (P(self.far.ha.at(a * GA / 32 * 36)), P(self.far.hb.at(a * GA / 32 * 36)));
+            self.link.swap(raw(h, 0, k * w / 32 * 36), raw(o, 0, k * w / 32 * 36));
+            self.lap(4);
+            cu.send(self.mq, h.0, k * w);
+            cu.send(self.ms, h.at(k * w), k * w / 8);
+            cu.send(self.mid, o.0, k * w / 32 * 36);
+            cu.go("njoin", k, 1, 256, &[self.mq, self.ms, self.mid, self.mid + (k * w) as u64, self.q, self.qs, w as u64, self.me as u64]);
+            self.product(out, self.q, self.qs, self.u, D, k);
+            cu.go("nwrite", k, 1, 256, &[xs(a), c.write, self.u, 0, 0]);
+            let Some(f) = &c.ffn else { continue };
+            self.x = xs(a);
+            self.read(&f.read, 0, k);
+            self.x = x0;
+            self.product(&f.up, self.q, self.qs, self.mid, f.up.rows, k);
+            cu.go("nact", k, f.up.rows / 2048, 64, &[self.mid, self.mq, self.ms, f.up.rows as u64]);
+            self.product(&f.down, self.mq, self.ms, us(a), D, k);
+            cu.fetch(self.far.fa.at(a * D), us(a), k * D);
+            cu.mark(self.far.ffn[i]);
+        }
+        let Some(f) = &c.ffn else { return };
+        for (i, &(a, k)) in parts.iter().enumerate() {
+            self.wait_for(self.far.ffn[i], 6);
+            self.link.swap(raw(self.far.fa, a * D, k * D), raw(self.far.fb, a * D, k * D));
+            self.lap(7);
+            cu.send(self.ub, self.far.fb.at(a * D), k * D);
+            cu.go("nplus", k, 1, 256, &[us(a), self.ub]);
+            if moe.is_none() { cu.go("nwrite", k, 1, 256, &[xs(a), f.write, us(a), 0, 0]); }
+        }
+        let (Some(m), Some((load, from))) = (moe, load) else { return };
+        let mine = Instant::now();
+        while self.team.busy.load(Acquire) || !load.done.load(Acquire) { self.link.idle(); }
+        self.lap(5);
+        // the processor gets as much as it can do while the card is busy
+        let (cpu, card) = (*self.team.end.lock().unwrap() - from, load.end.lock().unwrap().unwrap().max(mine) - from);
+        let p = &mut self.far.part[c.att.is_none() as usize];
+        *p = (*p * (card.as_secs_f64() / cpu.as_secs_f64().max(1e-6)).clamp(0.5, 2.0).powf(0.7)).clamp(1e-6, 1e-3);
+        let cm = l.ffn.as_ref().unwrap().moe.as_ref().unwrap();
+        for &(a, k) in parts {
+            let (s, h) = unsafe { (b.acc.sl(a * LAT, k * LAT), self.far.sums.sl(a * LAT, k * LAT)) };
+            for (s, h) in s.iter_mut().zip(h) { *s += *h; }
+            self.lap(8);
+            self.link.swap(raw(b.acc, a * LAT, k * LAT), raw(self.far.theirs, 0, k * LAT));
+            self.lap(7);
+            for t in 0..k { unsafe {
+                let (s, o) = (b.acc.sl((a + t) * LAT, LAT), self.far.theirs.sl(t * LAT, LAT));
+                for (s, o) in s.iter_mut().zip(o) { *s += *o; }
+                finish(cm, s, &b.xl, a + t);
+                let x = b.xl.at(a + t);
+                std::ptr::copy_nonoverlapping(x.q, self.far.hq.at((a + t) * LAT), LAT);
+                std::ptr::copy_nonoverlapping(x.s, self.far.hs.at((a + t) * LAT / 32), LAT / 32);
+            } }
+            cu.send(self.q, self.far.hq.at(a * LAT), k * LAT);
+            cu.send(self.qs, self.far.hs.at(a * LAT / 32), k * LAT / 32);
+            self.product(&m.up, self.q, self.qs, self.u2, D, k);
+            cu.go("nwrite", k, 1, 256, &[xs(a), f.write, us(a), 0, self.u2]);
+            self.lap(8);
+        }
+    }
+    /// `route` for a long reading: those of this computer's experts that the fewest tokens want go to the processor, the others to the card.
+    fn route_long(&mut self, li: usize, n: usize, m: &Moe, g: Spots, att: bool) -> (Arc<Load>, Instant) {
+        const T: usize = 4;
+        let (b, md, cu, from) = (self.b, self.md, self.cu, Instant::now());
+        let one = |i: usize| for t in (i..n).step_by(T) { choose(md, m, b, t); unsafe { b.xl.put(t, b.la.at(t * LAT), LAT); } };
+        std::thread::scope(|s| { for i in 1..T { let one = &one; s.spawn(move || { crate::sys::aside(); one(i) }); } one(0); });
+        note(li, n, b);
+        let mut c = [0usize; NE];
+        for i in 0..n * K { c[unsafe { *b.ex.at(i) } as usize] += 1; }
+        let v: Vec<(usize, usize)> = c.iter().enumerate().filter(|(_, c)| **c > 0).map(|(e, c)| (e, *c)).collect();
+        let (mut who, mut todo) = ([9u8; NE], vec![]);
+        self.dir.assign(li, n, &v, &mut who, &mut todo);
+        self.perform(&todo);
+        let me = self.me as u8;
+        let here = |e: usize| !md.tab[li * NE + e].load(Acquire).is_null();
+        let mut mine: Vec<(usize, usize, bool)> = v.iter().filter(|x| who[x.0] == me).map(|&(e, k)| (e, k, here(e))).collect();
+        // (what is still to be read from the file last)
+        mine.sort_by_key(|x| (!x.2, std::cmp::Reverse(x.1)));
+        let (mut room, mut left) = (self.far.part[!att as usize] * n as f64, MOST * K);
+        for x in mine.iter().rev().filter(|x| x.2) {
+            room -= ours(x.1);
+            if room < 0.0 || x.1 > left { break; }
+            left -= x.1;
+            who[x.0] = 5;
+        }
+        self.work.set(li, n, |e| who[e] == 5, b);
+        self.team.go(&self.work);
+        let mut uses = vec![vec![]; NE];
+        for i in 0..n * K { unsafe { let e = *b.ex.at(i) as usize; if who[e] == 2 + me || who[e] == me { uses[e].push(((i / K) as i32, *b.wt.at(i))); } } }
+        let (mut u, mut on) = (0, vec![]);
+        for &(e, _) in &v { if who[e] == 2 + me {
+            let p = self.dir.card[self.me].slots.iter().position(|&y| y == li * NE + e).unwrap();
+            jobs(spot(self.hot.end, p), &uses[e], &mut u, &mut on);
+        } }
+        let todo = mine.iter().filter(|x| who[x.0] == me).map(|x| { let mut o = vec![]; jobs(0, &uses[x.0], &mut 0, &mut o); (x.0, o) }).collect();
+        let (h, first, sz) = (self.far.h, n * (LAT + LAT / 8), size_of::<Job<EIGHT>>());
+        unsafe {
+            for t in 0..n {
+                let i = b.xl.at(t);
+                std::ptr::copy_nonoverlapping(i.q as *const u8, h.at(t * LAT), LAT);
+                std::ptr::copy_nonoverlapping(i.s as *const u8, h.at(n * LAT + t * LAT / 8), LAT / 8);
+            }
+            for (k, j) in on.iter().enumerate() { (h.at(first + k * sz) as *mut Job<EIGHT>).write_unaligned(*j); }
+        }
+        cu.send_in(self.far.q, g.j, h.0, first + on.len() * sz);
+        cu.go_in(self.far.q, "nzero", (n * LAT).div_ceil(256), 1, 256, &[g.acc, (n * LAT) as u64]);
+        cu.mark_in(self.far.q, self.far.begun);
+        let w = Arc::new(Load { li, n, here: on, todo: Mutex::new(todo), at: g.at, j: g.j, acc: g.acc, begun: self.far.begun, left: AtomicU64::new(LANES as u64), end: Mutex::new(None), done: AtomicBool::new(false) });
+        for g in &self.far.go { g.send(w.clone()).unwrap(); }
+        (w, from)
     }
     /// The draft layer's input, into the streams: from the tokens and, in the second stream, what the model made of those before.
     fn mixed(&self, x: &PNext, toks: &[u32]) {
@@ -1052,17 +1358,21 @@ impl Pair {
         let mine = [ram as u32, card as u32, ((ns - file) / 1000) as u32];
         let v = ints(&mut self.link, &mine, 3);
         let theirs = [v[0], v[1], v[2]];
-        let open = self.open(self.pos + n);
+        let open = self.open(self.pos + n, n);
         let o = self.dir.balance(n, if self.me == 0 { [mine, theirs] } else { [theirs, mine] }, open);
         // (the context may only take a place when nothing is on its way there)
         while (self.hot.come.load(Acquire) as usize) < self.dir.late[self.me] { self.link.idle(); }
         self.perform(&o);
     }
-    /// The cards' places for experts when the context has `n` tokens and grows some more.
-    fn open(&self, n: usize) -> [usize; 2] {
-        let most = std::env::var("A16_HOT").ok().and_then(|s| s.parse().ok()).unwrap_or(NONE);
+    /// What the context takes of the cards when it has `n` tokens and grows some more.
+    fn held_by(&self, n: usize) -> usize {
         let n = (n + DRAFT + 256).min(self.cap + DRAFT);
-        let held = n.min(self.near) * self.step + n.saturating_sub(self.near) * self.thin;
+        n.min(self.near) * self.step + n.saturating_sub(self.near) * self.thin
+    }
+    /// The cards' places for experts then, before a pass of `k` tokens.
+    fn open(&self, n: usize, k: usize) -> [usize; 2] {
+        let most = std::env::var("A16_HOT").ok().and_then(|s| s.parse().ok()).unwrap_or(NONE);
+        let held = self.held_by(n) + if k > MOST { Spots::at(0, k).1 + 256 } else { 0 };
         self.share.map(|s| (s.saturating_sub(held) / SPOT).min(most))
     }
     fn perform(&self, v: &[Task]) {
@@ -1130,7 +1440,7 @@ fn ours(k: usize) -> f64 { 0.00007 + 0.00005 * k as f64 }
 /// The file beside the model with how much each expert was used: an f32 each.
 static KEPT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 fn uses() -> std::path::PathBuf { std::env::var("A16_USES").map(Into::into).unwrap_or_else(|_| KEPT.get().unwrap().clone()) }
-const HELLO: u32 = 0x4e414e34;
+const HELLO: u32 = 0x4e414e35;
 fn ints(l: &mut Link, out: &[u32], n: usize) -> Vec<u32> {
     let o: Vec<u8> = out.iter().flat_map(|x| x.to_le_bytes()).collect();
     let mut i = vec![0u8; n * 4];
@@ -1139,9 +1449,15 @@ fn ints(l: &mut Link, out: &[u32], n: usize) -> Vec<u32> {
 }
 /// What the first computer tells the other: 0, read these tokens; 1, begin anew; 2, the end; 3, print the times; 4, keep only the first of the
 /// last pass's tokens; 5, guess what follows this one; 6, keep the state in this place; 7, go back to it;
-/// 8, a picture's rows; 9, forget a picture.
+/// 8, a picture's rows; 9, forget a picture; 11, read these many tokens (`long`).
 impl Pair {
+    /// (At most `lot` tokens; of more than MOST no logits.)
     pub fn forward(&mut self, toks: &[u32], rows: &[usize]) {
+        if toks.len() > MOST {
+            assert!(rows.is_empty());
+            ints(&mut self.link, &[11, toks.len() as u32, 0].into_iter().chain(toks.iter().copied()).collect::<Vec<_>>(), 0);
+            return self.long(toks);
+        }
         let v: Vec<u32> = [0, toks.len() as u32, rows.len() as u32].into_iter().chain(toks.iter().copied()).chain(rows.iter().map(|&r| r as u32)).collect();
         ints(&mut self.link, &v, 0);
         self.pass(toks, rows);
@@ -1173,7 +1489,11 @@ impl Pair {
     pub fn missed(&self) -> (u64, u64, u64) { (self.dir.asked, self.dir.missed, self.dir.hot) }
     /// Waits until this computer has read all the experts it holds at the start.
     pub fn ready(&mut self) { while self.hot.come.load(Acquire) < self.first { std::thread::sleep(Duration::from_millis(5)); } self.hot.come.fetch_sub(self.first, Relaxed); self.first = 0; let f = self.md.far.lock().unwrap(); while !f.s.q.lock().unwrap().is_empty() { std::thread::sleep(Duration::from_millis(20)); } }
-    fn rest(&mut self) { let v = self.dir.rest(&self.all, &self.used); self.perform(&v); self.ready(); self.hot.time(self.cu, self.md); }
+    fn rest(&mut self) { let v = self.dir.rest(&self.all, &self.used); self.perform(&v); self.ready(); self.hot.time(self.cu, self.md);
+        let (mine, m) = ((self.hot.each * 1e9) as u32, self.me);
+        let theirs = ints(&mut self.link, &[mine], 1)[0];
+        (self.dir.each[m], self.dir.each[1 - m]) = (mine as f64 / 1e9, theirs as f64 / 1e9);
+    }
     /// The first computer, over the connections of `reach`.
     pub fn call(md: &'static Model, path: &str, (f, f2): (TcpStream, TcpStream), cap: usize, nt: usize) -> Pair {
         crate::pool::here(0);
@@ -1238,6 +1558,7 @@ pub fn help(path: &str, at: &str, ram: usize, nt: usize, next: Option<&str>) {
                 let v = ints(&mut p.link, &[], n + r);
                 p.pass(&v[..n], &v[n..].iter().map(|&r| r as usize).collect::<Vec<_>>());
             }
+            11 => { let v = ints(&mut p.link, &[], h[1] as usize); p.long(&v); }
             1 => p.reset(),
             8 => {
                 let mut v = vec![0f32; h[2] as usize * D];

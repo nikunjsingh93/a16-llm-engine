@@ -181,7 +181,7 @@ impl Runner {
         for &to in keep.iter().filter(|&&p| p > had && p + 1 < n).chain([&(n - 1)]) {
             while at < to {
                 if !go(at) { return None; }
-                let k = (to - at).min(crate::nano::MOST);
+                let k = self.p.lot(to - at);
                 self.p.forward(&t[at..at + k], &[]);
                 at += k;
             }

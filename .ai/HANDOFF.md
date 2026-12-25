@@ -2,7 +2,7 @@
 
 ## Last Updated
 
-Date: 2026-12-24
+Date: 2026-12-25
 Agent: Claude Code (Opus 5.6)
 
 ## Current State
@@ -20,10 +20,17 @@ Their launchers also make, edit and enlarge pictures on request (FLUX.2 Klein, F
 
 Since 2026-12-23 both laptops together run Mistral 5 Nano (MXFP4, 92k of context, drafts, pictures). It is in the Dell's launcher beside Qwen4, on the same port; the ThinkPad's part is the
 user service `a16-nano`. One model at a time: each laptop answers 503 for Qwen4 while Nano has its memory. Both need the same build of `a16`. The ThinkPad's own `a16` service (Qwen4)
-runs the Dell's build of 2026-12-24, with songs; its `a16-nano` the one before that (they fit).
+runs the Dell's build of 2026-12-24, with songs; its `a16-nano` and the Dell have the one of 2026-12-25.
 
 ## Recently Completed
 
+- 2026-12-25: **Nano reads long prompts about twice as fast** (asked for, after a look at strata-c2-lite). Up to 2,048 tokens go through a layer together, so each expert is sent to a card once for all of them; and new kernels
+  for the experts and the dense product. Changed: `src/gpu/pair.rs` (`long`), `cuda.rs` (`Lane`), `nano.cu`, `nano.ptx`, `src/gpu/nano.rs`, `src/nano.rs`, `nanochat.rs`. How: PROJECT.md, "On two laptops"; times and what
+  did not help: FINDINGS. The two computers' version changed (`HELLO`), so both need the same build. Installed on both (before: `a16.before-wide`).
+  In turn with the old build: 4,400 tokens 276 against 139 tok/s, 4,196 after 58,000 227 against 121, 34,300 up to position 92,300 with both hot 187 against 86. Writing as before.
+  Checked: the same bits (100 rows of logits and the written tokens) in all three, and at 4,400 with `A16_NEAR=3000`, `A16_WIDE=768` and 4096 (these with the kernels in place); Nano on the Dell alone the same bits as its
+  reference; Qwen4 on the Dell the same logits and 150 tokens as before; 28 tests on Windows. Through the launcher: a chat of 11,940 tokens (260 tok/s), a second question (11,939 kept), a client that left while it read, a picture.
+  Not run: `accuracy.sh` (Qwen4's forward pass and kernels did not change). Known: whether the client is still there is looked at between passes, so after it leaves it can take up to about 10 s until the next request starts.
 - 2026-12-24: **songs on the ThinkPad too** (asked for). The Dell's models and programs copied over the cable (checksums right; the same card and kind of processor, so nothing was built), into `ACE-Step-1.5`
   beside the other models, the programs in its `engine`. The launcher is the Dell's file (before: `a16.before-songs`, `a16-settings.txt.before-songs`); songs are kept in `Music/a16`.
   Checked there by real requests: 0:30 without a singer in 53 s the first time and 35 s the second (Dell: 20), 1:30 sung in 59 s, 1 min 45 s with the writing, over the network; most of the card used 2,959 MiB (the 0:30 song).
@@ -451,7 +458,7 @@ Earlier in the same session, with the same engine code:
 
 ## Next Steps
 
-- Mistral 5 Nano over both NVIDIA laptops: a chat that fills 92k (the owner tests it; 64,800 tokens so far). Why the Dell stays at 16 W when it has cooled to 77 degrees. A direct Thunderbolt link in TCP's place would now save
+- Mistral 5 Nano over both NVIDIA laptops: a real chat that fills 92k (a test text of 92,300 tokens worked; the owner's chats went up to 77,700). Why the Dell stays at 16 W when it has cooled to 77 degrees. A direct Thunderbolt link in TCP's place would now save
   little: swaps wait mostly for the other side's work.
 - Pictures: once JoltDesk shows them (its own repository), try one from there and one through the owner's reverse proxy, and see that the link has the public address and https.
 - The NVIDIA version on the second laptop (done 2026-12-18, above): if the owner wants, a lower clock (`max_perf_pct`) there instead of

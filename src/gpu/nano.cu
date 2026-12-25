@@ -14,6 +14,10 @@ enum { D = 3072, S = 3, R = 3, NE = 512, HD = 256, TOP = 2048, PART = 256 };
 // what a card with H of the 24 heads has of a token's channels, and of the products they come from
 template <int H> struct N { enum { C = H * 704, GA = H * 64, Y = C + GA + (H == 24 ? 128 : 64) }; };
 DV int dp(int a, int b, int c) { int d; asm("dp4a.s32.s32 %0,%1,%2,%3;" : "=r"(d) : "r"(a), "r"(b), "r"(c)); return d; }
+// A sum of products that starts with ZERO is a number between 2^23 and 2^24 when its bits are read as a float, as long as it stays below
+// 2^22: so it becomes one by a subtraction. (The card has few units that turn whole numbers into floats.)
+enum { ZERO = 0x4b400000 };
+DV float whole(int a) { return __int_as_float(a) - 12582912.f; }
 DV float half(u16 h) { float f; asm("cvt.f32.f16 %0,%1;" : "=f"(f) : "h"(h)); return f; }
 DV float sig(float x) { return 1.f / (1.f + expf(-x)); }
 // Over all threads of the block (WP warps of 32): the sums of the M values.
@@ -50,18 +54,17 @@ template <int T> DV void mvt(const int *R_ W, const u16 *R_ ws, const int *R_ X,
 }
 #define MV(T) G void nv_##T(const int *W, const u16 *ws, const int *X, const float *xs, float *O, int rows, int words, int ys) { mvt<T>(W, ws, X, xs, O, rows, words, ys); }
 MV(1) MV(2) MV(3) MV(4)
-// Many: a block makes 64 rows x 64 tokens, a thread 4 x 4 of them.
-G void nm(const int *R_ W, const u16 *R_ ws, const int *R_ X, const float *R_ xs, float *R_ O, int rows, int words, int ys, int n) {
-    enum { NR = 64, NT = 64, RR = 4, TT = 4, N = 256 };
+// Many: a block makes 64 rows x 16 TT tokens, a thread 4 x TT of them.
+template <int TT> DV void mm(const int *R_ W, const u16 *R_ ws, const int *R_ X, const float *R_ xs, float *R_ O, int rows, int words, int ys, int n) {
+    enum { NR = 64, NT = 16 * TT, RR = 4, N = 256 };
     __shared__ int w[8][NR], x[8][NT]; __shared__ float u[NR], v[NT];
     const int id = threadIdx.x, ir = id % 16, it = id / 16, r0 = blockIdx.x * NR, t0 = blockIdx.y * NT, ns = words / 8;
     float y[RR][TT]; FOR(i, RR) FOR(j, TT) y[i][j] = 0;
     for (int g = 0; g < ns; g++) {
-        FOR(i, 2) {
-            const int j = i * N + id, k = j / 64, c = g * 8 + k, t = t0 + id % 64, r = r0 + id % 64;
-            w[k][id % 64] = r < rows ? W[(size_t)c * rows + r] : 0; x[k][id % 64] = t < n ? X[(size_t)t * words + c] : 0;
-        }
-        if (id < 64) { const int t = t0 + id, r = r0 + id; u[id] = r < rows ? half(ws[(size_t)g * rows + r]) : 0; v[id] = t < n ? xs[t * ns + g] : 0; }
+        FOR(i, 2) { const int j = i * N + id, c = g * 8 + j / NR, r = r0 + j % NR; w[j / NR][j % NR] = r < rows ? W[(size_t)c * rows + r] : 0; }
+        FOR(i, TT / 2) { const int j = i * N + id, c = g * 8 + j % 8, t = t0 + j / 8; x[j % 8][j / 8] = t < n ? X[(size_t)t * words + c] : 0; }
+        if (id < NR) { const int r = r0 + id; u[id] = r < rows ? half(ws[(size_t)g * rows + r]) : 0; }
+        if (id < NT) { const int t = t0 + id; v[id] = t < n ? xs[t * ns + g] : 0; }
         __syncthreads();
         int a[RR][TT]; FOR(i, RR) FOR(j, TT) a[i][j] = 0;
         FOR(k, 8) {
@@ -73,6 +76,8 @@ G void nm(const int *R_ W, const u16 *R_ ws, const int *R_ X, const float *R_ xs
     }
     FOR(i, RR) FOR(j, TT) { const int r = r0 + ir * RR + i, t = t0 + it * TT + j; if (r < rows && t < n) O[(size_t)t * ys + r] = y[i][j]; }
 }
+G void nm_64(const int *W, const u16 *ws, const int *X, const float *xs, float *O, int rows, int words, int ys, int n) { mm<4>(W, ws, X, xs, O, rows, words, ys, n); }
+G void nm_128(const int *W, const u16 *ws, const int *X, const float *xs, float *O, int rows, int words, int ys, int n) { mm<8>(W, ws, X, xs, O, rows, words, ys, n); }
 // the router's 512 products (f32): a block has 64 rows and 4 tokens
 G void nrt(const float *R_ W, const float *R_ x, float *R_ y, int n) {
     __shared__ float s[64][4];
@@ -107,6 +112,8 @@ G void nwrite(float *R_ x, const float *R_ w, const float *R_ u, const float *R_
         FOR(s, S) { float y = z * w[S * S + s]; FOR(i, S) y = fmaf(v[i], w[s * S + i], y); b[s * D + c] = y; }
     }
 }
+// u += b, n rows
+G void nplus(float *R_ u, const float *R_ b) { const int t = blockIdx.x; for (int c = threadIdx.x; c < D; c += 256) u[(size_t)t * D + c] += b[(size_t)t * D + c]; }
 // one stream of x = the rows of u
 G void nseed(float *R_ x, const float *R_ u, int s) { const int t = blockIdx.x; for (int c = threadIdx.x; c < D; c += 256) x[((size_t)t * S + s) * D + c] = u[(size_t)t * D + c]; }
 // q = max(0, 16 tanh(x / 16))^2 as int8: a block of 64 threads has 2048 of a token's `cols`
@@ -457,7 +464,7 @@ template <int T> DV void four(const unsigned char *R_ W, const int *R_ x, const 
         const unsigned v = *w; const int l = fp4(v), h = fp4(v >> 4); const float u = exp2half(*e);
         FOR(t, T) {
             const int *q = x + ((size_t)at[t] * nb + g) * 8 + k; const float s = __fmul_rn(u, xs[at[t] * nb + g]);
-            a[t] = fmaf((float)dp(l, q[0], 0), s, a[t]); b[t] = fmaf((float)dp(h, q[4], 0), s, b[t]);
+            a[t] = fmaf(whole(dp(l, q[0], ZERO)), s, a[t]); b[t] = fmaf(whole(dp(h, q[4], ZERO)), s, b[t]);
         }
     }
     FOR(t, T) { float c = a[t] + b[t]; c += __shfl_xor_sync(~0u, c, 1); c += __shfl_xor_sync(~0u, c, 2); o[t] = c; }
@@ -488,6 +495,46 @@ G void nx1(const Job *R_ J, const int *R_ x, const float *R_ xs, int *R_ q, floa
 G void nx2(const Job *R_ J, const int *R_ q, const float *R_ qs, long long *R_ acc) {
     const Job &j = J[blockIdx.y];
     if (j.n == 1) two_<1>(j, q, qs, acc); else if (j.n == 2) two_<2>(j, q, qs, acc); else if (j.n == 3) two_<3>(j, q, qs, acc); else two_<4>(j, q, qs, acc);
+}
+// The same for up to eight tokens, with the same bits: a thread has four rows at once (and of each two of the eight sums), so that it reads
+// a token's numbers once for all four. 64 threads have 64 rows.
+struct Wide { const unsigned char *w; int n, u, t[8]; float by[8]; };
+template <int T> DV void eight(const unsigned char *R_ W, const int *R_ x, const float *R_ xs, const int *at, int rows, int nb, int r, int k, float (*o)[T]) {
+    const unsigned *w = (const unsigned *)W + (size_t)r * 4 + k, *e = (const unsigned *)(W + (size_t)rows * nb * 16 + r); float a[4][T], b[4][T];
+    FOR(i, 4) FOR(t, T) a[i][t] = b[i][t] = 0;
+    for (int g = 0; g < nb; g++, w += rows * 4, e += rows / 4) {
+        int l[4], h[4]; float u[4]; const unsigned c = *e;
+        FOR(i, 4) { const unsigned v = w[i * 4]; l[i] = fp4(v); h[i] = fp4(v >> 4); u[i] = exp2half(c >> (8 * i) & 255); }
+        FOR(t, T) {
+            const int *q = x + ((size_t)at[t] * nb + g) * 8 + k; const int p0 = q[0], p1 = q[4]; const float z = xs[at[t] * nb + g];
+            FOR(i, 4) { const float s = __fmul_rn(u[i], z); a[i][t] = fmaf(whole(dp(l[i], p0, ZERO)), s, a[i][t]); b[i][t] = fmaf(whole(dp(h[i], p1, ZERO)), s, b[i][t]); }
+        }
+    }
+    FOR(i, 4) FOR(t, T) { float c = a[i][t] + b[i][t]; c += __shfl_xor_sync(~0u, c, 1); c += __shfl_xor_sync(~0u, c, 2); o[i][t] = c; }
+}
+template <int T> DV void wone(const Wide &J, const int *R_ x, const float *R_ xs, int *R_ q, float *R_ qs) {
+    enum { ROWS = 4096, IN = 768 };
+    __shared__ float y[T][64];
+    const int id = threadIdx.x, k = id & 3; float v[4][T]; int at[T]; FOR(t, T) at[t] = J.t[t < J.n ? t : 0];
+    eight<T>(J.w, x, xs, at, ROWS, IN / 32, blockIdx.x * 64 + id / 4 * 4, k, v);
+    FOR(t, T) { float z = 0; FOR(i, 4) if (i == k) z = v[i][t]; const float e = expx(fmaxf(z, 0.f) * 0.125f), u = (e - 1.f) / (e + 1.f) * 16.f; y[t][id] = u * u; }
+    __syncthreads();
+    const int t = id / 2, h = id % 2;
+    if (t < min(T, J.n)) { float z[32]; FOR(i, 32) z[i] = y[t][h * 32 + i]; put(z, q + (size_t)(J.u + t) * (ROWS / 4) + blockIdx.x * 16 + h * 8, qs + (J.u + t) * (ROWS / 32) + blockIdx.x * 2 + h); }
+}
+template <int T> DV void wtwo(const Wide &J, const int *R_ q, const float *R_ qs, long long *R_ acc) {
+    enum { ROWS = 768, IN = 4096 };
+    const int id = threadIdx.x, k = id & 3; float v[4][T]; int at[T]; FOR(t, T) at[t] = J.u + (t < J.n ? t : 0);
+    eight<T>(J.w + (size_t)ROWS * IN / 32 * 17, q, qs, at, ROWS, IN / 32, blockIdx.x * 64 + id / 4 * 4, k, v);
+    FOR(t, T) if (t < J.n) { float z = 0; FOR(i, 4) if (i == k) z = v[i][t]; atomicAdd((unsigned long long *)&acc[(size_t)J.t[t] * ROWS + blockIdx.x * 64 + id], (unsigned long long)(long long)((double)(z * J.by[t]) * 4294967296.0)); }
+}
+G void nw1(const Wide *R_ J, const int *R_ x, const float *R_ xs, int *R_ q, float *R_ qs) {
+    const Wide &j = J[blockIdx.y];
+    if (j.n == 1) wone<1>(j, x, xs, q, qs); else if (j.n == 2) wone<2>(j, x, xs, q, qs); else if (j.n <= 4) wone<4>(j, x, xs, q, qs); else wone<8>(j, x, xs, q, qs);
+}
+G void nw2(const Wide *R_ J, const int *R_ q, const float *R_ qs, long long *R_ acc) {
+    const Wide &j = J[blockIdx.y];
+    if (j.n == 1) wtwo<1>(j, q, qs, acc); else if (j.n == 2) wtwo<2>(j, q, qs, acc); else if (j.n <= 4) wtwo<4>(j, q, qs, acc); else wtwo<8>(j, q, qs, acc);
 }
 // An expert as the file has it (its two products from bytes a and b of `raw` on) laid out as above.
 G void nlay(const unsigned char *R_ raw, unsigned char *R_ W, int a, int b) {
